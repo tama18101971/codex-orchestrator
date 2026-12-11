@@ -1,0 +1,17 @@
+# Подготовка к публикации
+
+Предлагаемая начальная версия по SemVer — `0.1.0`. Файл `VERSION` служит источником версии для установщиков. После изменения пакета пересоберите `INSTALL_PROMPT.md` командой `python tests/build_install_prompt.py` и запустите проверки. GitHub Actions проверяет форматы, соответствие промпта дистрибутиву и жизненный цикл установки. Для тестов нужны Python 3.11+ и PyYAML. Установщикам Python не требуется.
+
+**Описание GitHub**
+
+> Universal multi-agent orchestrator skill for OpenAI Codex with dynamic model selection, configurable reasoning, independent code review and controlled Git workflow.
+
+**Topics**
+
+`codex`, `openai`, `ai-agents`, `multi-agent`, `agent-skills`, `subagents`, `orchestrator`, `coding-agents`, `developer-tools`.
+
+**Лицензия**
+
+Проект распространяется по лицензии MIT. Правообладатель — Dmitriy Gorin. [LICENSE](../LICENSE)
+
+Перед первой публикацией проверьте состав коммита, выполните CI и согласуйте создание удалённого репозитория и публикацию.

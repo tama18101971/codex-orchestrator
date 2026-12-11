@@ -1,0 +1,6 @@
+interface:
+  display_name: "Оркестратор"
+  short_description: "Один исполнитель с выбранной моделью Codex"
+
+policy:
+  allow_implicit_invocation: false

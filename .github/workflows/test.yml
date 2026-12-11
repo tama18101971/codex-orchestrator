@@ -1,0 +1,28 @@
+name: Install and uninstall
+'on': [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            installer: bash
+          - os: macos-latest
+            installer: /bin/bash
+          - os: windows-latest
+            installer: powershell.exe
+            extra: --other-shell pwsh
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.3
+      - run: python tests/test_installers.py --shell ${{ matrix.installer }} ${{ matrix.extra }}
+      - run: python tests/build_install_prompt.py --check

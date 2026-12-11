@@ -1,0 +1,3 @@
+.codex-orchestrator/
+.codex-orchestrator.lock/
+__pycache__/
