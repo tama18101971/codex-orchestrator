@@ -23,11 +23,13 @@ flowchart TD
 
 ## Быстрая установка
 
-Откройте скачанный каталог дистрибутива. Укажите существующий каталог проекта.
+Для установки нужен Git и доступ к приватному репозиторию на GitHub. Настройте аутентификацию GitHub для Git перед клонированием. Выполните команды из каталога, где будет храниться отдельная копия установщика. В `Project` или `--project` укажите существующий каталог проекта, в который хотите установить Skill.
 
 **Windows PowerShell**
 
 ```powershell
+git clone https://github.com/tama18101971/codex-orchestrator.git
+Set-Location -LiteralPath 'codex-orchestrator'
 .\scripts\install.ps1 -Project 'C:\Projects\Мой проект' -DryRun
 .\scripts\install.ps1 -Project 'C:\Projects\Мой проект'
 ```
@@ -35,15 +37,15 @@ flowchart TD
 **Linux и macOS**
 
 ```bash
+git clone https://github.com/tama18101971/codex-orchestrator.git
+cd codex-orchestrator
 bash scripts/install.sh --project "$HOME/projects/Мой проект" --dry-run
 bash scripts/install.sh --project "$HOME/projects/Мой проект"
 ```
 
-Чтобы установить в текущий каталог, перейдите в проект, вызовите скрипт по пути к дистрибутиву и опустите аргумент каталога. После установки откройте новую сессию Codex в корне проекта.
+После установки откройте новую сессию Codex в корне целевого проекта.
 
 **Через промпт**. Скопируйте весь [INSTALL_PROMPT.md](INSTALL_PROMPT.md) в новую сессию Codex, открытую в целевом проекте. Промпт содержит офлайн-копию пакета и использует те же установщики.
-
-**Вручную**. Скопируйте каталог `.agents/skills/orchestrator` из дистрибутива и добавьте правило из `scripts/agents-block.md` в корневой `AGENTS.md`. При существующей установке ознакомьтесь с [порядком миграции](docs/installation.md). Автоматическое удаление доступно для установки с манифестом.
 
 ## Использование
 
@@ -73,7 +75,7 @@ $orchestrator model=gpt-6-luna iterations=0 -- Только чтение. Объ
 
 ## Обновление и удаление
 
-Запустите установщик из новой версии дистрибутива для того же проекта. Версия видна в `.codex-orchestrator/manifest` и сообщении скрипта. Резервные копии изменяемых файлов остаются в `.codex-orchestrator/backups/`.
+В клонированном репозитории выполните `git pull --ff-only`, затем повторите команду установки для того же проекта. Команды удаления ниже также выполняются из клонированного репозитория. Версия видна в `.codex-orchestrator/manifest` и сообщении скрипта. Резервные копии изменяемых файлов остаются в `.codex-orchestrator/backups/`.
 
 ```powershell
 .\scripts\uninstall.ps1 -Project 'C:\Projects\Мой проект' -DryRun
