@@ -201,7 +201,7 @@ if (( dry )); then printf 'Dry run. No files written.\n'; exit; fi
 
 mkdir -p -- "$root/$state/backups"
 backup=$(mktemp -d "$root/$state/backups/operation.XXXXXXXX")
-chmod 700 -- "$backup"
+chmod 700 "$backup"
 for file in "${plan[@]}"; do
     if [[ -f $root/$file ]]; then
         mkdir -p -- "$backup/$(dirname -- "$file")"
