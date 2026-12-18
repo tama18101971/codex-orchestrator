@@ -1,5 +1,6 @@
 """Local orchestration state. Run with python -I -B orchestrator.py ACTION ..."""
 import argparse
+import logging
 import subprocess
 from datetime import datetime, timezone
 import json
@@ -9,6 +10,7 @@ import re
 import signal
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -75,14 +77,19 @@ def create(data):
     if not isinstance(stages, list) or not stages:
         raise Failure("empty_plan")
     for stage in stages:
+        if "read_scope" in data:
+            stage.setdefault("read_scope", data["read_scope"])
         if not stage["tasks"] or not isinstance(stage["tasks"], list):
             raise Failure("empty_stage")
         if not all(isinstance(t, str) and t.strip() for t in stage["tasks"]):
             raise Failure("invalid_task")
-        if not isinstance(stage["scope"], list):
+        if "read_scope" in stage and parsed["provider"] != "openrouter":
+            raise Failure("external_only")
+        if not isinstance(stage["scope"], list) or not isinstance(stage.get("read_scope", []), list):
             raise Failure("invalid_scope")
-        for name in stage["scope"]:
-            if not name or not ws.eligible(name) or any(p in ("", ".", "..") for p in name.rstrip("/").split("/")):
+        for name in stage["scope"] + stage.get("read_scope", []):
+            if (not isinstance(name, str) or not name or not ws.eligible(name) or "\\" in name or ":" in name
+                    or any(p in ("", ".", "..") for p in name.removesuffix("/").split("/"))):
                 raise Failure("invalid_scope")
     if not isinstance(data.get("readonly", False), bool):
         raise Failure("invalid_readonly")
@@ -102,6 +109,8 @@ def markdown(state):
              f"Исполнитель {state['provider']} / {state['model']}, effort={state['effort'] or 'default'}, "
              f"iterations={state['iterations']}", "", f"Статус — {state['status']}"]
     for i, stage in enumerate(state["stages"]):
+        if "read_scope" in stage:
+            lines.extend(["", f"Дополнительно для чтения на этапе {i+1} — " + ", ".join(stage["read_scope"])])
         done = range(1, len(stage["tasks"]) + 1) if i < state["stage"] else (
             state["done"] if i == state["stage"] else [])
         lines.extend(["", f"## Этап {i+1}", "", "Область — " + ", ".join(stage["scope"]), "",
@@ -174,17 +183,53 @@ def validate_report(state, report):
     return "review"
 
 
+def included(stage):
+    return stage["scope"] + stage["read_scope"] if "read_scope" in stage else None
+
+
+def activity(sandbox):
+    result = {}
+    for name in ws.files(sandbox):
+        meta = (sandbox / name).stat()
+        result[name] = (meta.st_mtime_ns, meta.st_size)
+    return result
+
+
+def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
+    # Publish counts only. Never log command lines, worker output or file contents.
+    previous = baseline
+    last_change = time.monotonic()
+    while not stop.is_set():
+        try:
+            current = activity(sandbox)
+            if current != previous:
+                previous = current
+                last_change = time.monotonic()
+            event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"],
+                         elapsed_s=int(time.time() - state["start"]), launches=row["launches"],
+                         changed_files=sum(baseline.get(f) != current.get(f)
+                                           for f in baseline.keys() | current.keys() if f != PROGRESS),
+                         idle_files_s=int(time.monotonic() - last_change),
+                         updated_at=datetime.now(timezone.utc).isoformat())
+            ws.save(ws.child(folder, "progress.json"), event)
+            logging.getLogger("progress").info(json.dumps(event))
+        except (Failure, OSError):
+            pass  # A file may disappear during a check.
+        stop.wait(interval)
+
+
 def external(root, folder, state, row, timeout, tools):
     if not os.environ.get(KEY, "").strip():
         raise Failure("missing_key")
     base, work = folder / "base", folder / "work"
+    stage = state["stages"][state["stage"]]
     if not base.exists():
         initial = folder / ("initial-" + str(state["attempt"]))
-        ws.copy(root, initial, project=True)
+        ws.copy(root, initial, project=True, include=included(stage))
         initial.rename(base)
-    if work.exists():
-        ws.verify_base(root, base)
-    scope = state["stages"][state["stage"]]["scope"]
+    else:
+        ws.verify_base(root, base, included(stage))
+    scope = stage["scope"]
     with tempfile.TemporaryDirectory(prefix="stage-") as directory:
         sandbox = Path(directory).resolve()
         if sandbox.is_relative_to(root):
@@ -197,11 +242,17 @@ def external(root, folder, state, row, timeout, tools):
         if not state["readonly"]:
             progress.write_text(initial, encoding="utf-8")
         original = ws.index(sandbox)
+        stop = threading.Event()
+        watcher = threading.Thread(target=monitor, args=(sandbox, folder, state, row, stop, activity(sandbox)),
+                                   daemon=True)
+        watcher.start()
         try:
             report = provider.run(sandbox, assignment(state), state["model"], state["effort"],
                                   row, lambda: ws.index(sandbox) == original,
                                   timeout, state["readonly"], tools)
         finally:
+            stop.set()
+            watcher.join()
             done = state["done"]
             if not state["readonly"]:
                 ws.child(sandbox, PROGRESS)
@@ -232,6 +283,23 @@ def execute(root, run, state, action, data, timeout, tools):
     folder.mkdir(exist_ok=True)
     native = state["provider"] == "openai"
     phase = state["status"]
+    stage = state["stages"][index]
+    scope = [] if state["readonly"] else stage["scope"]
+    if action == "review":
+        if native or phase != "interrupted":
+            raise Failure("invalid_phase", phase)
+        if not (folder / "work").is_dir():
+            raise Failure("no_snapshot")
+        ws.verify_base(root, folder / "base", included(stage))
+        changes = ws.changes(folder, scope)
+        if not changes["paths"]:
+            raise Failure("no_changes")
+        report = dict(status="interrupted", done=state["done"], build="unverified", tests="unverified",
+                      summary="Сохранённая копия без подтверждённого отчёта. Проверьте все задания вручную.",
+                      reason=state.get("interruption", "unknown"))
+        state.update(status="review", changes=changes, report=report)
+        persist(root, run, state)
+        return dict(status="review", changes=changes, report=report)
     if action == "diff":
         if native:
             raise Failure("use_project_git_diff")
@@ -240,7 +308,8 @@ def execute(root, run, state, action, data, timeout, tools):
         if phase != "review":
             raise Failure("review_required")
         if not native:
-            ws.apply(root, folder, state["stages"][index]["scope"], state["changes"])
+            ws.apply(root, folder, scope, state["changes"], included(stage))
+        state.pop("interruption", None)
         state["history"].append(dict(stage=index + 1, corrections=state["corrections"],
                                      report=state.pop("report"), changes=state.pop("changes", None)))
         state.update(stage=index + 1, status="complete" if index+1 == len(state["stages"]) else "ready",
@@ -248,7 +317,11 @@ def execute(root, run, state, action, data, timeout, tools):
         persist(root, run, state)
         return {"status": state["status"]}
     if action == "fix":
-        if phase not in ("review", "blocked") or not data["feedback"].strip():
+        if phase not in ("review", "blocked", "interrupted"):
+            raise Failure("invalid_phase", phase)
+        if phase == "interrupted" and (native or not (folder / "work").is_dir()):
+            raise Failure("no_snapshot")
+        if not isinstance(data.get("feedback"), str) or not data["feedback"].strip():
             raise Failure("feedback_required")
         if state["corrections"] >= state["iterations"]:
             raise Failure("correction_limit")
@@ -272,9 +345,11 @@ def execute(root, run, state, action, data, timeout, tools):
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
         row = stats_row(state)
         state["status"] = "interrupted"
+        reviewed_before = state.pop("changes", None)
+        state.pop("report", None)
+        state.pop("interruption", None)
         persist(root, run, state)
         try:
-            reviewed_before = state.get("changes")
             before = provider.key_usage() if os.environ.get(KEY) else None
             try:
                 report = external(root, folder, state, row, timeout, tools)
@@ -302,6 +377,9 @@ def execute(root, run, state, action, data, timeout, tools):
                 row["issues"] = issues
         except BaseException as exc:
             row.update(result=getattr(exc, "code", "interrupted"), seconds=round(time.time()-state["start"], 3))
+            state["interruption"] = row["result"]
+            if row["result"] == "outside_scope":
+                row["outside_scope"] = exc.detail
             persist(root, run, state)
             record(root, row)
             raise
@@ -361,16 +439,17 @@ def handle(root, action, name="", data=None, timeout=1800, tools=()):
                 raise Failure("plan_changed")
         if action == "status":
             return {k: state.get(k) for k in ("id", "provider", "model", "effort", "stage", "status",
-                                               "done", "corrections", "report", "changes")}
+                                               "done", "corrections", "report", "changes", "interruption")}
         return execute(root, run, state, action, data, timeout, tools)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["init", "parse", "usage", "check", "status", "run", "report",
-                                          "fix", "diff", "accept", "record", "experiment"])
+                                          "fix", "diff", "review", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--quiet-progress", action="store_true", help="write progress only to progress.json")
     parser.add_argument("--tool-dir", action="append", default=[], type=Path)
     args = parser.parse_args()
     secret = os.environ.get(KEY, "")
@@ -388,6 +467,8 @@ def main():
         tools = [p.resolve(strict=True) for p in args.tool_dir]
         if any(not p.is_dir() or p in (Path.home(), Path.cwd(), Path(p.anchor)) for p in tools):
             raise Failure("invalid_tool_dir")
+        if not args.quiet_progress:
+            logging.basicConfig(format="%(message)s", level=logging.INFO)
         result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools)
         output = json.dumps(result, ensure_ascii=False)
         if secret and secret in output:

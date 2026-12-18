@@ -262,6 +262,79 @@ class Runtime(unittest.TestCase):
         with self.assertRaisesRegex(p.Failure, "plan_changed"):
             self.call("accept")
 
+    def test_recover_timeout_without_executor(self):
+        self.start(stages=[dict(tasks=["first"], scope=["src/"])] * 2)
+        def timeout(*args):
+            self.fake(*args)
+            raise p.Failure("timeout")
+        with patch.object(p, "process", side_effect=timeout) as worker:
+            with self.assertRaisesRegex(p.Failure, "timeout"):
+                self.call("run")
+            with self.assertRaisesRegex(p.Failure, "review_required"):
+                self.call("accept")
+            folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
+            for side in ("base", "work"):
+                cache = folder / side / ".pytest_cache"
+                cache.mkdir()
+                (cache / "nodeids").write_text(side)
+            result = self.call("review")
+            self.assertEqual(result["report"]["reason"], "timeout")
+            self.assertEqual(result["report"]["tests"], "unverified")
+            self.assertEqual(result["changes"]["paths"], ["src/main.c"])
+            self.assertNotIn(".pytest_cache", self.call("diff")["diff"])
+            self.assertEqual(self.file.read_bytes(), b"dirty\n")
+            (folder / "work/src/main.c").write_bytes(b"tamper")
+            with self.assertRaisesRegex(p.Failure, "review_changed"):
+                self.call("accept")
+            (folder / "work/src/main.c").write_bytes(b"edited\n")
+            self.call("accept")
+            self.assertEqual(worker.call_count, 1)
+            self.assertEqual(self.file.read_bytes(), b"edited\n")
+            self.assertFalse((self.root / ".pytest_cache").exists())
+
+    def test_outside_scope_recheck_and_direct_feedback(self):
+        self.start()
+        def outside(args, prompt, work, *rest):
+            (work / "extra").write_bytes(b"unexpected")
+            return self.fake(args, prompt, work, *rest)
+        with patch.object(p, "process", side_effect=outside), self.assertRaises(p.Failure) as err:
+            self.call("run")
+        self.assertEqual(err.exception.detail, ["extra"])
+        with self.assertRaisesRegex(p.Failure, "outside_scope"):
+            self.call("review")
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        (folder / "work/extra").unlink()
+        self.call("fix", {"feedback": "Use TOMLKit"})
+        def correction(args, prompt, work, *rest):
+            self.assertIn("Use TOMLKit", prompt)
+            self.assertEqual((work / "src/main.c").read_bytes(), b"edited\n")
+            (work / ".pytest_cache").mkdir()
+            (work / ".pytest_cache/nodeids").write_text("noise")
+            return self.fake(args, prompt, work, *rest)
+        with patch.object(p, "process", side_effect=correction):
+            result = self.call("run")
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["metrics"]["corrections"], 1)
+        self.assertFalse((folder / "work/.pytest_cache").exists())
+
+    def test_read_scope_and_progress(self):
+        self.start(read_scope=["rules.txt"])
+        (self.root / "private.txt").write_text("local")
+        (self.root / "rules.txt").write_text("rules")
+        def limited(args, prompt, work, *rest):
+            self.assertFalse((work / "private.txt").exists())
+            self.assertTrue((work / "rules.txt").exists())
+            return self.fake(args, prompt, work, *rest)
+        with patch.object(p, "process", side_effect=limited):
+            self.call("run")
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        event = json.loads((folder / "progress.json").read_bytes())
+        self.assertEqual(event["attempt"], 1)
+        self.assertNotIn("rules.txt", str(event))
+        (self.root / "rules.txt").write_text("different")
+        with self.assertRaisesRegex(p.Failure, "project_changed"):
+            self.call("accept")
+
     def test_partial_and_retry(self):
         self.start(stages=[dict(tasks=["first", "second"], scope=["src/"])] * 2)
         def interrupt(args, prompt, work, *rest):

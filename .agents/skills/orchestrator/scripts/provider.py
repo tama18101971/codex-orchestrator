@@ -89,7 +89,7 @@ def isolated_env(directory):
 def tool_settings(work, tools, fs, readonly):
     """Expose the current Python and explicitly selected SDKs to command tools."""
     paths = []
-    variables = {"PYTHONDONTWRITEBYTECODE": "1"}
+    variables = {"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"}
     for path in tools:
         if (path / "penv").is_dir() and (path / "platforms").is_dir():
             for sub in ("penv", "python3", "packages", "platforms"):
@@ -313,6 +313,7 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=1800, readonly=Fa
                 raise Failure("timeout")
             if info is None:
                 info = catalog(model, effort, min(15, remaining))
+                stats.update(catalog_model=info["model"], catalog_efforts=info.get("efforts"))
             if len(prompt.encode()) > min(65536, info.get("context") or 65536):
                 raise Failure("prompt_too_large")
             with tempfile.TemporaryDirectory(prefix="worker-config-") as directory:
