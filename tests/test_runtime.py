@@ -1,0 +1,249 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/orchestrator/scripts"))
+import orchestrator as o
+import provider as p
+import workspace as ws
+
+MODEL = "vendor/agent:free"
+INFO = dict(model=MODEL, context=32768)
+SECRET = "dummy-unit-key-123"
+REPORT = dict(done=[1], status="done", summary="tested", build="passed", tests="passed")
+
+
+def events(report):
+    return b"\n".join(json.dumps(item).encode() for item in [
+        dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(report))),
+        dict(type="turn.completed", usage=dict(input_tokens=42, output_tokens=7, cached_input_tokens=0))])
+
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "Проект 1"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        self.file = self.root / "src/main.c"
+        self.file.write_bytes(b"dirty\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {
+            p.KEY: SECRET, "CODEX_HOME": "wrong", "TOKEN": SECRET}))
+        self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.enterContext(patch.object(p.shutil, "which", return_value="codex"))
+        self.sleep = self.enterContext(patch.object(p.time, "sleep"))
+        self.name = ""
+
+    def call(self, action, data=None):
+        return o.handle(self.root, action, self.name, data)
+
+    def start(self, command=None, **extra):
+        data = {"command": command or f"$orchestrator provider=openrouter model={MODEL} effort=high -- work",
+                "scope": ["src/"], **extra}
+        setup = self.call("init", data)
+        self.name = setup["plan"] or setup["id"]
+
+    def fake(self, args, prompt, work, env, timeout):
+        self.assertNotIn(SECRET, str(args) + prompt)
+        self.assertNotIn("TOKEN", env)
+        self.assertNotEqual(env["CODEX_HOME"], "wrong")
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn("--no-subagents", args)
+        self.assertIn(MODEL, args)
+        self.assertFalse((work / ".env").exists())
+        self.assertFalse((work / ".codex").exists())
+        (work / "src/main.c").write_bytes(b"edited\n")
+        return 0, events(REPORT), SECRET.encode()
+
+    def test_native_legacy_roundtrip(self):
+        self.start("$orchestrator SOL -- x=y\n  task", resolved_model="native-id")
+        assignment = self.call("run")
+        self.assertIn("x=y\n      task", assignment["message"])
+        self.assertEqual((assignment["model"], assignment["effort"]), ("native-id", "high"))
+        self.call("report", {"report": REPORT})
+        self.assertEqual(self.call("accept")["status"], "complete")
+        self.assertEqual(o.parse("$orchestrator provider=openai sol work")["provider"], "openai")
+        for bad in ("sol model=a work", "sol iterations=-1 work", "provider=other a task", "a effort= work"):
+            with self.assertRaises(p.Failure):
+                o.parse("$orchestrator " + bad)
+
+    def test_catalog(self):
+        entry = dict(id=MODEL, pricing=dict(prompt="0", completion="0"), supported_parameters=["tools"])
+        for meta, accepted in [({}, False), ({"supported_efforts": []}, False),
+                               ({"supported_efforts": None}, True), ({"supported_efforts": ["high"]}, True)]:
+            entry["reasoning"] = meta
+            if accepted:
+                self.assertIn("high", p.check_model(entry, "high")["efforts"])
+            else:
+                with self.assertRaisesRegex(p.Failure, "unsupported_effort"):
+                    p.check_model(entry, "high")
+        entry["reasoning"] = dict(mandatory=True, supported_efforts=None)
+        with self.assertRaisesRegex(p.Failure, "unsupported_effort"):
+            p.check_model(entry, "none")
+        entry["pricing"]["prompt"] = "1"
+        with self.assertRaisesRegex(p.Failure, "free_unconfirmed"):
+            p.check_model(entry, None)
+        self.assertFalse(any("model_reasoning_effort" in s for s in p.arguments(self.root, INFO, None)))
+
+    def test_review_resume_and_stats(self):
+        (self.root / ".env").write_text(SECRET)
+        (self.root / ".codex").mkdir()
+        config = self.root / ".codex/config.toml"
+        config.write_bytes(b"model='unchanged'")
+        self.start(stages=[dict(tasks=["part1"], scope=["src/"]), dict(tasks=["part2"], scope=["src/"])])
+        with patch.object(p, "process", side_effect=self.fake):
+            self.call("run")
+            self.assertIn("+edited", self.call("diff")["diff"])
+            self.assertEqual(self.file.read_bytes(), b"dirty\n")
+            self.assertIn("[x] T1", (self.root / self.name).read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(p.Failure, "invalid_phase"):
+                self.call("run")
+            self.call("fix", {"feedback": "retry"})
+            self.call("run")
+            self.call("accept")
+            self.assertEqual(self.file.read_bytes(), b"edited\n")
+            self.assertEqual(self.call("status")["stage"], 1)
+            self.call("run")
+            self.call("accept")
+        self.assertEqual(config.read_bytes(), b"model='unchanged'")
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, journal)
+        rows = [json.loads(line) for line in journal.splitlines()]
+        self.assertEqual([r["corrections"] for r in rows], [0, 1, 0])
+        self.assertEqual(rows[0]["input_tokens"], 42)
+        self.assertIsNone(rows[0]["cost"])
+        self.assertIsNone(rows[0]["cached_input_tokens"])
+
+    def test_concurrent_edit_and_lock(self):
+        self.start()
+        with ws.lock(self.root), self.assertRaisesRegex(p.Failure, "project_busy"):
+            self.call("run")
+        with patch.object(p, "process", side_effect=self.fake):
+            self.call("run")
+        self.file.write_bytes(b"new changes")
+        with self.assertRaisesRegex(p.Failure, "project_changed"):
+            self.call("accept")
+        self.assertEqual(self.file.read_bytes(), b"new changes")
+
+    def test_missing_key(self):
+        self.start()
+        del os.environ[p.KEY]
+        with self.assertRaisesRegex(p.Failure, "missing_key"):
+            self.call("run")
+        p.catalog.assert_not_called()
+
+    def test_git_index_new_files_and_dirty_worktree(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, env=ws.git_env())
+        git("init", "-q")
+        git("add", "src/main.c")
+        staged = git("ls-files", "--stage")
+        self.file.write_bytes(b"dirty worktree\n")
+        (self.root / ".gitignore").write_bytes(b"hidden.txt\n")
+        (self.root / "hidden.txt").write_bytes(b"private")
+        (self.root / "src/untracked.c").write_bytes(b"other")
+        self.start()
+
+        def edit(args, prompt, work, env, timeout):
+            self.assertFalse((work / ".git").exists())
+            self.assertFalse((work / "hidden.txt").exists())
+            self.assertEqual((work / "src/main.c").read_bytes(), self.file.read_bytes())
+            self.assertEqual((work / "src/untracked.c").read_bytes(), b"other")
+            (work / "src/new.c").write_bytes(b"new")
+            return self.fake(args, prompt, work, env, timeout)
+
+        with patch.object(p, "process", side_effect=edit):
+            self.call("run")
+        self.assertIn("new.c", self.call("diff")["diff"])
+        self.call("accept")
+        self.assertEqual(git("ls-files", "--stage"), staged)
+        self.assertEqual((self.root / "src/new.c").read_bytes(), b"new")
+        self.assertEqual((self.root / "src/untracked.c").read_bytes(), b"other")
+
+    def test_secret_in_report_and_malformed_stream(self):
+        with self.assertRaisesRegex(p.Failure, "secret_in_result"):
+            p.interpret(0, events(dict(REPORT, summary=SECRET)), b"", {})
+        with self.assertRaisesRegex(p.Failure, "invalid_events"):
+            p.interpret(0, b"broken json", b"", {})
+        self.start()
+        with patch.object(p, "process", return_value=(0, events(dict(REPORT, summary=SECRET)), b"")), \
+                self.assertRaisesRegex(p.Failure, "secret_in_result"):
+            self.call("run")
+        for path in (self.root / ws.STATE).rglob("*"):
+            if path.is_file():
+                self.assertNotIn(SECRET.encode(), path.read_bytes())
+
+    def test_experiment_role_separation(self):
+        for role, provider in (("orchestrator", "openai"), ("executor", "openrouter")):
+            self.call("experiment", dict(role=role, provider=provider, mode="C", revision="test"))
+        path = self.root / ws.STATE / "stats/experiments.jsonl"
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        self.assertEqual([r["role"] for r in rows], ["orchestrator", "executor"])
+        self.assertTrue(all(r["plus_usage"] is None for r in rows))
+
+    def test_transport(self):
+        for status, expected, count in [(401, "invalid_key", 1), (402, "quota", 1),
+                                        (404, "model_unavailable", 1), (429, "rate_limit", 3),
+                                        ("DNS", "network", 3)]:
+            with self.subTest(status=status):
+                self.start()
+                with patch.object(p, "process", return_value=(1, b"", f"{status} {SECRET}".encode())) as proc:
+                    with self.assertRaisesRegex(p.Failure, expected) as caught:
+                        self.call("run")
+                    self.assertNotIn(SECRET, str(caught.exception))
+                    self.assertEqual(proc.call_count, count)
+
+    def test_timeout_cancel(self):
+        with self.assertRaisesRegex(p.Failure, "timeout"):
+            p.process([sys.executable, "-c", "import time;time.sleep(10)"], "", self.root,
+                      p.isolated_env(self.root), 0.1)
+        with patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt), \
+                patch.object(subprocess, "run"), self.assertRaisesRegex(p.Failure, "cancelled"):
+            p.process([sys.executable, "-c", "pass"], "", self.root, {}, 1)
+
+    def test_untrusted_progress_and_scope(self):
+        self.start(stages=[dict(tasks=["test"], scope=[])] * 2)
+        with patch.object(p, "process", side_effect=self.fake), self.assertRaisesRegex(p.Failure, "outside_scope"):
+            self.call("run")
+        self.assertEqual(self.file.read_bytes(), b"dirty\n")
+        plan = self.root / self.name
+        plan.write_bytes(plan.read_bytes().replace(b"[ ] CP1", b"[x] CP1"))
+        with self.assertRaisesRegex(p.Failure, "plan_changed"):
+            self.call("accept")
+
+    def test_partial_and_retry(self):
+        self.start(stages=[dict(tasks=["first", "second"], scope=["src/"])] * 2)
+        def interrupt(args, prompt, work, *rest):
+            progress = work / o.PROGRESS
+            progress.write_bytes(progress.read_bytes().replace(b"[ ] T1", b"[x] T1"))
+            (work / "src/main.c").write_bytes(b"half")
+            raise p.Failure("cancelled")
+        with patch.object(p, "process", side_effect=interrupt), self.assertRaisesRegex(p.Failure, "cancelled"):
+            self.call("run")
+        self.assertEqual(self.call("status")["done"], [1])
+        def finish(args, prompt, work, *rest):
+            self.assertEqual((work / "src/main.c").read_bytes(), b"half")
+            self.assertIn("[x] T1", prompt)
+            return 0, events(dict(REPORT, done=[1, 2])), b""
+        with patch.object(p, "process", side_effect=finish):
+            self.call("run")
+        self.call("accept")
+
+    def test_no_corrections(self):
+        self.start("$orchestrator sol iterations=0 test")
+        self.call("run")
+        self.call("report", {"report": dict(REPORT, tests="failed")})
+        with self.assertRaisesRegex(p.Failure, "correction_limit"):
+            self.call("fix", {"feedback": "fix tests"})
+        with self.assertRaisesRegex(p.Failure, "review_required"):
+            self.call("accept")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

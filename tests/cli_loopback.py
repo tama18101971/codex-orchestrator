@@ -1,0 +1,93 @@
+"""Opt-in real Codex CLI test. Only a loopback Responses fixture, no real key."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import tempfile
+from threading import Thread
+from unittest.mock import patch
+import unittest
+
+from test_runtime import o, p, REPORT, SECRET
+
+MODEL = "fixture/cli-test"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path != "/api/v1/models":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"data": [dict(id=MODEL, supported_parameters=["tools"],
+                                                   context_length=64000,
+                                                   reasoning={"supported_efforts": ["high"]})]}).encode())
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        self.server.requests.append((body, self.headers.get("Authorization") == "Bearer " + SECRET))
+        if self.path != "/api/v1/responses" or SECRET.encode() in raw:
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def event(kind, **kwargs):
+            payload = json.dumps(dict(type=kind, **kwargs))
+            self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
+
+        event("response.created", response={"id": "resp_mock"})
+        if len(self.server.requests) == 1:
+            command = ("if ($env:OPENROUTER_API_KEY) { throw 'leaked' }\n"
+                       "Set-Content -LiteralPath 'demo.c' -Value 'int main(void){return 0;}'\n"
+                       "Write-Output 'fixture-ok'" if os.name == "nt" else
+                       "test -z \"$OPENROUTER_API_KEY\" && echo 'int main(void){return 0;}' > demo.c && echo fixture-ok")
+            item = dict(type="function_call", id="fc_mock", call_id="call_mock", name="exec_command",
+                        arguments=json.dumps({"cmd": command}))
+        else:
+            item = dict(type="message", role="assistant", id="msg_mock",
+                        content=[dict(type="output_text", text=json.dumps(dict(REPORT, build="skipped", tests="skipped")))])
+        event("response.output_item.done", output_index=0, item=item)
+        event("response.completed", response=dict(id="resp_mock", status="completed",
+                                                  usage=dict(input_tokens=42, output_tokens=7, total_tokens=49)))
+
+
+class Loopback(unittest.TestCase):
+    def test_worker(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.requests = []
+            Thread(target=server.serve_forever, daemon=True).start()
+            root = Path(tmp).resolve()
+            try:
+                with patch.object(p, "API", f"http://127.0.0.1:{server.server_port}/api/v1"), \
+                        patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET, "NO_PROXY": "127.0.0.1"}):
+                    run = o.handle(root, "init", data={
+                        "command": f"$orchestrator provider=openrouter model={MODEL} effort=high -- Create demo.c",
+                        "scope": ["demo.c"]})["id"]
+                    result = o.handle(root, "run", run, timeout=40)
+                    self.assertFalse((root / "demo.c").exists())
+                    self.assertEqual(len(server.requests), 2)
+                    for body, auth in server.requests:
+                        self.assertTrue(auth)
+                        self.assertEqual(body["model"], MODEL)
+                        self.assertEqual(body["reasoning"]["effort"], "high")
+                        self.assertFalse(body.get("store"))
+                        self.assertFalse(body.get("previous_response_id"))
+                        self.assertNotIn(SECRET, json.dumps(body))
+                    outputs = [i["output"] for i in body["input"] if i.get("type") == "function_call_output"]
+                    self.assertIn("fixture-ok", str(outputs))
+                    self.assertEqual(result["changes"]["paths"], ["demo.c"])
+                    o.handle(root, "accept", run)
+                    self.assertIn(b"main", (root / "demo.c").read_bytes())
+            finally:
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

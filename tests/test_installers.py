@@ -17,6 +17,7 @@ from build_install_prompt import checked_payload
 PACKAGE = Path(__file__).resolve().parents[1]
 SKILL = Path(".agents/skills/orchestrator")
 PAYLOAD = [SKILL / name for name in ("SKILL.md", "agents/openai.yaml", "references/models.md")]
+PAYLOAD += [SKILL / "scripts" / name for name in ("orchestrator.py", "provider.py", "workspace.py")]
 STATE = Path(".codex-orchestrator")
 MANIFEST = STATE / "manifest"
 BEGIN = b"<!-- codex-orchestrator:begin -->"
@@ -135,7 +136,7 @@ class InstallTests(unittest.TestCase):
         version_next = self.temp / "next version"
         for name in ("scripts", ".agents"):
             shutil.copytree(PACKAGE / name, version_next / name)
-        (version_next / "VERSION").write_bytes(b"0.1.1\n")
+        (version_next / "VERSION").write_bytes(b"0.2.1\n")
         skill_file = version_next / PAYLOAD[0]
         skill_file.write_bytes(skill_file.read_bytes() + b"\nNew release.\n")
         block = version_next / "scripts/agents-block.md"
@@ -151,6 +152,25 @@ class InstallTests(unittest.TestCase):
                                 and (folder / relative).read_bytes() == content for folder in backups))
         self.command("uninstall", package=version_next)
         self.assertEqual(instructions.read_bytes(), b"# User file")
+
+    def test_upgrade_v1_and_keep_history(self):
+        self.command()
+        manifest = self.project / MANIFEST
+        lines = manifest.read_bytes().splitlines()[:7]
+        lines[:2] = [b"codex-orchestrator/1", b"version 0.1.0"]
+        manifest.write_bytes(b"\n".join(lines) + b"\n")
+        for path in PAYLOAD[3:]:
+            (self.project / path).unlink()
+        journal = self.write(STATE / "stats/usage.jsonl", b"existing history")
+        conflict = self.write(PAYLOAD[-1], b"unmanaged")
+        self.command(fails=True)
+        self.assertEqual(conflict.read_bytes(), b"unmanaged")
+        conflict.unlink()
+        self.command()
+        self.assert_installed()
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/2\n"))
+        self.command("uninstall")
+        self.assertEqual(journal.read_bytes(), b"existing history")
 
     def test_missing_package_file_and_operation_lock(self):
         partial = self.temp / "partial distribution"

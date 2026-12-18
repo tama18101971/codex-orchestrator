@@ -24,6 +24,7 @@ skill=.agents/skills/orchestrator
 state=.codex-orchestrator
 manifest=$state/manifest
 files=("$skill/SKILL.md" "$skill/agents/openai.yaml" "$skill/references/models.md")
+files+=("$skill/scripts/orchestrator.py" "$skill/scripts/provider.py" "$skill/scripts/workspace.py")
 begin='<!-- codex-orchestrator:begin -->'
 end='<!-- codex-orchestrator:end -->'
 bom=$'\xef\xbb\xbf'
@@ -137,7 +138,11 @@ fi
 owned=0
 if [[ -f $root/$manifest ]]; then
     load_text "$root/$manifest"
-    pattern=$'^codex-orchestrator/1\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n([0-9a-f]{64})\n([0-9a-f]{64})\n([0-9a-f]{64})\n$'
+    count=${#files[@]}
+    [[ $value != codex-orchestrator/1$'\n'* ]] || count=3
+    pattern=$'^codex-orchestrator/[12]\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n'
+    for ((i=0; i<count; i++)); do pattern+=$'([0-9a-f]{64})\n'; done
+    pattern+='$'
     [[ $value =~ $pattern ]] || die 'invalid installation manifest'
     installed_version=${BASH_REMATCH[1]}
     agents_origin=${BASH_REMATCH[2]}
@@ -154,6 +159,10 @@ if (( owned )); then
         die 'the AGENTS.md managed section is missing or edited. Resolve it before proceeding'
     for i in "${!files[@]}"; do
         file=${files[i]}
+        if (( i >= count )); then
+            [[ $mode == uninstall || ! -e $root/$file ]] || die "unmanaged file: $file"
+            continue
+        fi
         [[ ! -e $root/$file || $(digest < "$root/$file") == "${hashes[i]}" ]] ||
             die "installed file was edited: $file. Preserve a copy and resolve the conflict first"
     done
@@ -178,7 +187,7 @@ if [[ $mode == install ]]; then
         new_agents=$prefix$new_block$before
         printf 'Install %s in %s\n' "$version" "$root"
     fi
-    new_manifest=$(printf 'codex-orchestrator/1\nversion %s\nagents %s\nblock %s\n' \
+    new_manifest=$(printf 'codex-orchestrator/2\nversion %s\nagents %s\nblock %s\n' \
         "$version" "$agents_origin" "$(printf '%s' "$new_block" | digest)"
         for file in "${files[@]}"; do digest < "$package/$file"; done)
     new_manifest+=$'\n'
@@ -190,7 +199,7 @@ if [[ $mode == install ]]; then
 else
     printf 'Uninstall %s from %s\n' "$installed_version" "$root"
     new_agents=$prefix$before$after
-    for file in "${files[@]}"; do
+    for file in "${files[@]:0:count}"; do
         if [[ -f $root/$file ]]; then plan+=("$file"); fi
     done
     plan+=(AGENTS.md "$manifest")
@@ -239,7 +248,7 @@ for file in "${plan[@]}"; do
     esac
 done
 if [[ $mode == uninstall ]]; then
-    for dir in "$skill/agents" "$skill/references" "$skill"; do
+    for dir in "$skill/agents" "$skill/references" "$skill/scripts" "$skill"; do
         rmdir -- "$root/$dir" 2>/dev/null || true
     done
 fi

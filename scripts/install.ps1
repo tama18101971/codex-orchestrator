@@ -23,6 +23,7 @@ $state = '.codex-orchestrator'
 $lock = Join-Path $root '.codex-orchestrator.lock'
 $manifest = "$state/manifest"
 $files = @("$skill/SKILL.md", "$skill/agents/openai.yaml", "$skill/references/models.md")
+$files += @("$skill/scripts/orchestrator.py", "$skill/scripts/provider.py", "$skill/scripts/workspace.py")
 $begin = '<!-- codex-orchestrator:begin -->'
 $end = '<!-- codex-orchestrator:end -->'
 # Latin-1 maps each byte to a character, allowing byte-preserving splices.
@@ -99,8 +100,10 @@ try {
     $manifestPath = Join-Path $root $manifest
     $owned = [IO.File]::Exists($manifestPath)
     if ($owned) {
-        $record = [regex]::Match((Read-BytesAsText $manifestPath),
-            '\Acodex-orchestrator/1\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n([0-9a-f]{64})\n([0-9a-f]{64})\n([0-9a-f]{64})\n\z')
+        $raw = Read-BytesAsText $manifestPath
+        $count = if ($raw.StartsWith("codex-orchestrator/1`n")) { 3 } else { $files.Count }
+        $record = [regex]::Match($raw, '\Acodex-orchestrator/[12]\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n' +
+            ('([0-9a-f]{64})\n' * $count) + '\z')
         if (-not $record.Success) { throw 'Invalid installation manifest.' }
         $installedVersion = $record.Groups[1].Value
         $origin = $record.Groups[2].Value
@@ -135,6 +138,10 @@ try {
         }
         for ($i = 0; $i -lt $files.Count; $i++) {
             $path = Join-Path $root $files[$i]
+            if ($i -ge $count) {
+                if (-not $Uninstall -and [IO.File]::Exists($path)) { throw "Unmanaged file: $path" }
+                continue
+            }
             if ([IO.File]::Exists($path) -and (Get-FileDigest $path) -cne $record.Groups[$i+4].Value) {
                 throw "Installed file was edited: $($files[$i]). Preserve a copy and resolve the conflict first."
             }
@@ -148,7 +155,7 @@ try {
     $writes = [ordered]@{}
     if ($Uninstall) {
         Write-Output "Uninstall $installedVersion from $root"
-        foreach ($file in $files) {
+        foreach ($file in $files[0..($count-1)]) {
             if ([IO.File]::Exists((Join-Path $root $file))) { $writes[$file] = $null }
         }
         $remaining = $prefix + $body + $after
@@ -166,7 +173,7 @@ try {
         $lf = [string][char]10
         $newBlock = $begin + $lf + $blockBody + $lf + $end + $lf
         $blockHash = Get-Digest ($bytes.GetBytes($newBlock))
-        $manifestLines = @('codex-orchestrator/1', "version $version", "agents $origin", "block $blockHash")
+        $manifestLines = @('codex-orchestrator/2', "version $version", "agents $origin", "block $blockHash")
         if ($owned) {
             $newAgents = $prefix + $body + $newBlock + $after
             Write-Output "Update $installedVersion to $version in $root"
@@ -207,7 +214,7 @@ try {
         else { Write-Atomic $file $writes[$file] }
     }
     if ($Uninstall) {
-        foreach ($directory in @("$skill/agents", "$skill/references", $skill)) {
+        foreach ($directory in @("$skill/agents", "$skill/references", "$skill/scripts", $skill)) {
             try { [IO.Directory]::Delete((Join-Path $root $directory)) }
             catch [IO.IOException] { }
             catch [UnauthorizedAccessException] { }

@@ -25,4 +25,5 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install PyYAML==6.0.3
       - run: python tests/test_installers.py --shell ${{ matrix.installer }} ${{ matrix.extra }}
+      - run: python tests/test_runtime.py
       - run: python tests/build_install_prompt.py --check
