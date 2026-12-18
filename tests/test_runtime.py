@@ -20,6 +20,8 @@ REPORT = dict(done=[1], status="done", summary="tested", build="passed", tests="
 
 def events(report):
     return b"\n".join(json.dumps(item).encode() for item in [
+        dict(type="item.completed", item=dict(type="command_execution", command="pio run", exit_code=0)),
+        dict(type="item.completed", item=dict(type="command_execution", command="python test.py", exit_code=0)),
         dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(report))),
         dict(type="turn.completed", usage=dict(input_tokens=42, output_tokens=7, cached_input_tokens=0))])
 
@@ -37,6 +39,7 @@ class Runtime(unittest.TestCase):
             p.KEY: SECRET, "CODEX_HOME": "wrong", "TOKEN": SECRET}))
         self.enterContext(patch.object(p, "catalog", return_value=INFO))
         self.enterContext(patch.object(p.shutil, "which", return_value="codex"))
+        self.usage = self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.sleep = self.enterContext(patch.object(p.time, "sleep"))
         self.name = ""
 
@@ -58,7 +61,7 @@ class Runtime(unittest.TestCase):
         self.assertIn(MODEL, args)
         self.assertFalse((work / ".env").exists())
         self.assertFalse((work / ".codex").exists())
-        (work / "src/main.c").write_bytes(b"edited\n")
+        (work / "src/main.c").write_bytes(b"second\n" if "part2" in prompt else b"edited\n")
         return 0, events(REPORT), SECRET.encode()
 
     def test_native_legacy_roundtrip(self):
@@ -130,6 +133,48 @@ class Runtime(unittest.TestCase):
         with self.assertRaisesRegex(p.Failure, "project_changed"):
             self.call("accept")
         self.assertEqual(self.file.read_bytes(), b"new changes")
+
+    def test_mixed_report_and_conflicting_results(self):
+        body = json.dumps(dict(REPORT, summary="nested {example}"))
+        for text in ["All steps completed.\n\n" + body, "~~~json\n" + body + "\n~~~"]:
+            self.assertEqual(p.extract_report(text)["done"], [1])
+        for text in ["plain text", body + body, body[:-1]]:
+            with self.assertRaises(ValueError):
+                p.extract_report(text)
+
+    def test_fake_success_is_blocked(self):
+        self.start()
+        stream = b"\n".join(events(REPORT).splitlines()[2:])
+        with patch.object(p, "process", return_value=(0, stream, b"")):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["report"]["issues"], ["no_changes", "unverified_build", "unverified_tests"])
+        self.assertEqual(result["metrics"]["tests"], "unverified")
+        with self.assertRaisesRegex(p.Failure, "review_required"):
+            self.call("accept")
+        self.call("fix", {"feedback": "run commands"})
+        with patch.object(p, "process", side_effect=self.fake):
+            self.assertEqual(self.call("run")["status"], "review")
+
+    def test_reading_a_test_is_not_running_it(self):
+        row = dict(commands=0, successful_commands=0, test_evidence=False)
+        def command(text, code=0):
+            p.evidence(dict(type="command_execution", command=text, exit_code=code), row)
+        command("Get-Content test.py")
+        command("echo pytest")
+        self.assertFalse(row["test_evidence"])
+        command('pwsh.exe -Command "python -B test.py"')
+        self.assertTrue(row["test_evidence"])
+        command("python -m unittest", 1)
+        self.assertFalse(row["test_evidence"])
+
+    def test_cost_delta_separate_from_request_cost(self):
+        self.start()
+        self.usage.side_effect = [1.01, 1.012]
+        with patch.object(p, "process", side_effect=self.fake):
+            metrics = self.call("run")["metrics"]
+        self.assertEqual(metrics["key_usage_delta_usd"], 0.002)
+        self.assertIsNone(metrics["cost"])
 
     def test_missing_key(self):
         self.start()
@@ -221,7 +266,7 @@ class Runtime(unittest.TestCase):
         self.start(stages=[dict(tasks=["first", "second"], scope=["src/"])] * 2)
         def interrupt(args, prompt, work, *rest):
             progress = work / o.PROGRESS
-            progress.write_bytes(progress.read_bytes().replace(b"[ ] T1", b"[x] T1"))
+            progress.write_bytes(b"\xef\xbb\xbf" + progress.read_bytes().replace(b"[ ] T1", b"[X] T1") + b"\r\n")
             (work / "src/main.c").write_bytes(b"half")
             raise p.Failure("cancelled")
         with patch.object(p, "process", side_effect=interrupt), self.assertRaisesRegex(p.Failure, "cancelled"):

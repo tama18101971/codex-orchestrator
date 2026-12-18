@@ -48,8 +48,12 @@ class Handler(BaseHTTPRequestHandler):
                        "Set-Content -LiteralPath 'demo.c' -Value 'int main(void){return 0;}'\n"
                        "Write-Output 'fixture-ok'" if os.name == "nt" else
                        "test -z \"$OPENROUTER_API_KEY\" && echo 'int main(void){return 0;}' > demo.c && echo fixture-ok")
+            if os.environ.get("TEST_PIO_ROOT"):
+                command = ("python -B -c \"print(2+2)\"\nif ($LASTEXITCODE) {throw 'python'}\n"
+                           "pio run -e ch -s -j 6\nif ($LASTEXITCODE) {throw 'build'}\n"
+                           "if (!(Test-Path .pio/build/ch/firmware.bin)) {throw 'missing firmware'}\n" + command)
             item = dict(type="function_call", id="fc_mock", call_id="call_mock", name="exec_command",
-                        arguments=json.dumps({"cmd": command}))
+                        arguments=json.dumps({"cmd": command, "yield_time_ms": 30000}))
         else:
             item = dict(type="message", role="assistant", id="msg_mock",
                         content=[dict(type="output_text", text=json.dumps(dict(REPORT, build="skipped", tests="skipped")))])
@@ -70,7 +74,16 @@ class Loopback(unittest.TestCase):
                     run = o.handle(root, "init", data={
                         "command": f"$orchestrator provider=openrouter model={MODEL} effort=high -- Create demo.c",
                         "scope": ["demo.c"]})["id"]
-                    result = o.handle(root, "run", run, timeout=40)
+                    tools = []
+                    if os.environ.get("TEST_PIO_ROOT"):
+                        self.assertEqual(os.name, "nt")
+                        tools.append(Path(os.environ["TEST_PIO_ROOT"]).resolve())
+                        (root / "platformio.ini").write_text(
+                            "[env:ch]\nplatform = ch32v\nboard = genericCH32V003F4P6\nframework = arduino\n")
+                        (root / "src").mkdir()
+                        (root / "src/main.cpp").write_text(
+                            "#include <Arduino.h>\nvoid setup(){}\nvoid loop(){delay(10);}\n")
+                    result = o.handle(root, "run", run, timeout=90, tools=tools)
                     self.assertFalse((root / "demo.c").exists())
                     self.assertEqual(len(server.requests), 2)
                     for body, auth in server.requests:

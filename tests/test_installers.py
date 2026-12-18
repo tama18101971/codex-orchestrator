@@ -136,7 +136,7 @@ class InstallTests(unittest.TestCase):
         version_next = self.temp / "next version"
         for name in ("scripts", ".agents"):
             shutil.copytree(PACKAGE / name, version_next / name)
-        (version_next / "VERSION").write_bytes(b"0.2.1\n")
+        (version_next / "VERSION").write_bytes(b"0.2.2\n")
         skill_file = version_next / PAYLOAD[0]
         skill_file.write_bytes(skill_file.read_bytes() + b"\nNew release.\n")
         block = version_next / "scripts/agents-block.md"

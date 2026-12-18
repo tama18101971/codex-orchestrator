@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -85,6 +86,35 @@ def isolated_env(directory):
     return env
 
 
+def tool_settings(work, tools, fs, readonly):
+    """Expose the current Python and explicitly selected SDKs to command tools."""
+    paths = []
+    variables = {"PYTHONDONTWRITEBYTECODE": "1"}
+    for path in tools:
+        if (path / "penv").is_dir() and (path / "platforms").is_dir():
+            for sub in ("penv", "python3", "packages", "platforms"):
+                if (path / sub).is_dir():
+                    fs[str(path / sub)] = "read"
+            for name in ("packages", "platforms"):
+                if not readonly:
+                    fs[str(path / (name + ".lock"))] = "write"
+                variables["PLATFORMIO_" + name.upper() + "_DIR"] = str(path / name)
+            variables.update(PLATFORMIO_CORE_DIR=str(work / ".pio" / "core"),
+                             PLATFORMIO_SETTING_ENABLE_TELEMETRY="false",
+                             PLATFORMIO_SETTING_CHECK_PLATFORMIO_INTERVAL="0")
+            paths.append(path / "penv" / ("Scripts" if os.name == "nt" else "bin"))
+        else:
+            fs[str(path)] = "read"
+            paths.append(path)
+    if os.name == "nt":
+        for path in {Path(sys.base_prefix), Path(sys.executable).parent}:
+            if (path / "python.exe").is_file() and (path / "Lib").is_dir() and path != Path.home():
+                fs[str(path)] = "read"
+                paths.append(path)
+    variables["PATH"] = os.pathsep.join([*map(str, paths), os.environ.get("PATH", "")])
+    return {"shell_environment_policy.set." + k: v for k, v in variables.items()}
+
+
 def arguments(work, info, effort, readonly=False, tools=()):
     binary = shutil.which("codex")
     if not binary or Path(binary).suffix.lower() in (".cmd", ".bat"):
@@ -113,11 +143,10 @@ def arguments(work, info, effort, readonly=False, tools=()):
         settings["model_reasoning_effort"] = effort
     if info.get("context"):
         settings["model_context_window"] = int(info["context"])
+    fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
+    settings.update(tool_settings(work, tools, fs, readonly))
     for key, value in settings.items():
         args.extend(["-c", key + "=" + json.dumps(value, ensure_ascii=False)])
-    fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
-    for path in tools:
-        fs[str(path)] = "read"
     table = ",".join(json.dumps(k, ensure_ascii=False) + "=" + json.dumps(v) for k, v in fs.items())
     args.extend(["-c", "permissions.worker.filesystem={" + table + "}", "-"])
     return args
@@ -146,9 +175,66 @@ def process(args, prompt, work, env, timeout):
         return child.returncode, stdout, stderr
 
 
+def extract_report(text):
+    """Allow commentary and fences, but never choose between conflicting objects."""
+    decoder = json.JSONDecoder()
+    candidates = []
+    pos = 0
+    while (start := text.find("{", pos)) >= 0:
+        try:
+            obj, pos = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict) and "status" in obj and "done" in obj:
+            candidates.append(obj)
+    if len(candidates) != 1:
+        raise ValueError
+    return candidates[0]
+
+
+def key_usage():
+    # Key-wide counter only. Never send credentials to a test server or redirect.
+    if API != "https://openrouter.ai/api/v1":
+        return None
+    import http.client
+    conn = http.client.HTTPSConnection("openrouter.ai", timeout=4)
+    try:
+        conn.request("GET", "/api/v1/key", headers={"Authorization": "Bearer " + os.environ[KEY]})
+        response = conn.getresponse()
+        if response.status == 200:
+            value = json.load(response)["data"]["usage"]
+            if isinstance(value, (float, int)) and value >= 0:
+                return value
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
+def evidence(item, stats):
+    if item.get("type") != "command_execution":
+        return
+    stats["commands"] += 1
+    successful = item.get("exit_code") == 0
+    stats["successful_commands"] += int(successful)
+    command = (item.get("command") or "").lower()
+    output = item.get("aggregated_output") or ""
+    if not successful and re.search(r"DLL relocation|перемещение системной DLL|system cannot execute the specified program", output, re.I):
+        stats["tool_error"] = "windows_executable_incompatible"
+    # Look for invocations, not a quoted filename in Get-Content or echo.
+    start = r"(?:^|[\n;&|]|-command\s+| -[lc]*c\s+)\s*['\"]?\s*(?:\.[\\/])?"
+    build = r"(?:(?:pio|platformio)\s+run|make|gcc|g\+\+|clang\+*|cargo build|cmake --build|dotnet build|add-type|npm run build)"
+    tests = r"(?:(?:python[3.0-9]*|py)(?:\s+-[bium]+)*\s+(?:\.[\\/])?(?:unittest|pytest|[\w./\\-]*test[\w.-]*\.py)|pytest|ctest|(?:npm|cargo|dotnet|pio|platformio)\s+test|test[\w.-]*\.ps1)"
+    for pattern, key in ((build, "build_evidence"), (tests, "test_evidence")):
+        if re.search(start + pattern + r"(?=\s|['\";&|]|$)", command):
+            stats[key] = successful and not re.search(r"\[FAILED\]|\*\*\* .*Error \d", output)
+
+
 def interpret(code, stdout, stderr, stats):
     # Raw output may contain source, command output and credentials. Never forward diagnostics.
-    stats["exit_code"] = code
+    stats.update(exit_code=code, commands=0, successful_commands=0, build_evidence=False, test_evidence=False)
     messages = [stderr.decode("utf-8", "replace")]
     last = completed = None
     failed = ran_tools = False
@@ -163,6 +249,8 @@ def interpret(code, stdout, stderr, stats):
             failed = True
         if kind in ("item.started", "item.completed"):
             item = event["item"]
+            if kind == "item.completed":
+                evidence(item, stats)
             if item["type"] in ("command_execution", "file_change", "mcp_tool_call"):
                 ran_tools = True
             if item["type"] == "agent_message" and kind == "item.completed":
@@ -181,7 +269,16 @@ def interpret(code, stdout, stderr, stats):
     if failed or code:
         message = "\n".join(messages)
         match = re.search(r"retry-after[:= ]+(\d+)", message, re.I)
-        error = Failure(classify(message), delay=match.group(1) if match else None)
+        delay = match.group(1) if match else None
+        retry_at = re.search(r"Try again at (.{19}) UTC", message)
+        if retry_at and not delay:
+            import calendar
+            try:
+                when = time.strptime(retry_at.group(1), "%Y-%m-%d %H:%M:%S")
+                delay = str(max(0, int(calendar.timegm(when) - time.time()) + 1))
+            except ValueError:
+                pass
+        error = Failure(classify(message), delay=delay)
         error.partial = ran_tools or last is not None
         raise error
     if not last or completed is None:
@@ -189,7 +286,7 @@ def interpret(code, stdout, stderr, stats):
     if os.environ[KEY] in last:
         raise Failure("secret_in_result")
     try:
-        report = json.loads(last)
+        report = extract_report(last)
         if not isinstance(report, dict) or report["status"] not in ("done", "blocked"):
             raise ValueError
         if not isinstance(report["summary"], str) or not isinstance(report["done"], list):
