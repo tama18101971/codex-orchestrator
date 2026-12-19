@@ -59,6 +59,8 @@ $orchestrator provider=openrouter model=recursive/flint-v1.1:free iterations=1 -
 
 ## Ошибки
 
+При `network` поле `detail` показывает источник (`catalog` или `cli`) и категорию причины (`dns`, `timeout`, `refused`, `disconnected`, `tls`, `request_failed`). Для CLI дополнительно видны код выхода и `partial` — были ли события работы инструментов или ответ модели. Данные доступны также через `status ID` в `interruption_detail`. Текст исключения и сырой вывод CLI не сохраняются. Перед повтором проверьте [сохранённую работу](usage.md).
+
 При invalid_key проверьте переменную, при quota — доступные лимиты, при model_unavailable и tools_unavailable — каталог. При incompatible проверьте поддержку Responses и функций CLI. Для rate_limit, overloaded и временных сетевых сбоев допускается до двух повторов с задержкой и учётом Retry-After, если он доступен. После инструментальных действий или изменения копии автоматический повтор запрещён. Тайм-аут запуска по умолчанию 1800 секунд, меняется через `run ID --timeout 900`. Отмена через Ctrl+C завершает процесс и сохраняет доступный прогресс. При принудительном завершении самого управляющего процесса может остаться блокировка, сверяйте её перед повторным запуском.
 
 При invalid_report, invalid_checklist, outside_scope, project_changed и review_changed проверьте план, сохранённый снимок и изменения проекта до продолжения. Не переносите автоматически отклонённую копию. При ошибке sandbox проверьте [поддержку Windows MXC](https://learn.chatgpt.com/docs/windows/windows-sandbox). Понижения уровня изоляции нет.

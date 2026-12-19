@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ MODEL = "vendor/agent:free"
 INFO = dict(model=MODEL, context=32768)
 SECRET = "dummy-unit-key-123"
 REPORT = dict(done=[1], status="done", summary="tested", build="passed", tests="passed")
+REVIEW = dict(REPORT, done=[1, 2], summary="Both tasks verified, host pytest passed", build="skipped")
 
 
 def events(report):
@@ -152,6 +154,8 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["metrics"]["tests"], "unverified")
         with self.assertRaisesRegex(p.Failure, "review_required"):
             self.call("accept")
+        with self.assertRaisesRegex(p.Failure, "no_changes"):
+            self.call("review", {"report": REPORT})
         self.call("fix", {"feedback": "run commands"})
         with patch.object(p, "process", side_effect=self.fake):
             self.assertEqual(self.call("run")["status"], "review")
@@ -243,6 +247,25 @@ class Runtime(unittest.TestCase):
                         self.call("run")
                     self.assertNotIn(SECRET, str(caught.exception))
                     self.assertEqual(proc.call_count, count)
+                    if expected == "network":
+                        self.assertEqual(caught.exception.detail["reason"], "dns")
+                        self.assertEqual(caught.exception.detail["source"], "cli")
+
+    def test_partial_network_failure_is_safe_and_not_retried(self):
+        self.start()
+        failure = dict(type="turn.failed", error=dict(message="stream disconnected " + SECRET))
+        stream = events(REPORT).splitlines()[0] + b"\n" + json.dumps(failure).encode()
+        with patch.object(p, "process", return_value=(1, stream, b"private text")) as proc, \
+                self.assertRaisesRegex(p.Failure, "network") as err:
+            self.call("run")
+        proc.assert_called_once()
+        detail = dict(source="cli", reason="disconnected", partial=True, exit_code=1)
+        self.assertEqual(err.exception.detail, detail)
+        self.assertEqual(self.call("status")["interruption_detail"], detail)
+        stats = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertEqual(json.loads(stats)["detail"], detail)
+        self.assertNotIn(SECRET.encode(), stats)
+        self.assertNotIn(b"private text", stats)
 
     def test_timeout_cancel(self):
         with self.assertRaisesRegex(p.Failure, "timeout"):
@@ -353,6 +376,144 @@ class Runtime(unittest.TestCase):
             self.call("run")
         self.call("accept")
 
+    def test_resume_limit_is_absolute_and_persisted(self):
+        self.start("$orchestrator sol iterations=1 work", stages=[dict(tasks=["part"], scope=[])] * 2)
+        self.call("run")
+        self.call("report", {"report": REPORT})
+        self.call("fix", {"feedback": "retry"})
+        self.call("run")
+        self.call("report", {"report": dict(REPORT, tests="failed")})
+        command = f"$orchestrator plan={self.name}"
+        self.assertEqual(o.parse(command), {"plan": self.name})
+        self.assertEqual(o.parse(command + " iterations=2"), {"plan": self.name, "iterations": 2})
+        for bad in (" iterations=-1", " iterations=０", " model=sol", " -- new task"):
+            with self.assertRaises(p.Failure):
+                o.parse(command + bad)
+        with self.assertRaisesRegex(p.Failure, "correction_limit"):
+            self.call("fix", {"feedback": "fix tests"})
+        before = self.call("status")
+        for bad in (0, -1, True, 2.5, None, " 3", "１"):
+            with self.assertRaises(p.Failure):
+                self.call("resume", {"iterations": bad})
+        self.assertEqual(self.call("status"), before)
+        self.assertEqual(self.call("resume", {"iterations": 2}), dict(before, iterations=2))
+        self.assertIn("iterations=2", (self.root / self.name).read_text(encoding="utf-8"))
+        self.call("fix", {"feedback": "fix tests"})
+        self.assertEqual(self.call("status")["corrections"], 2)
+        self.call("run")
+        self.call("report", {"report": REPORT})
+        with self.assertRaisesRegex(p.Failure, "correction_limit"):
+            self.call("fix", {"feedback": "one more"})
+        self.call("accept")
+        self.assertEqual(self.call("status")["corrections"], 0)
+        self.assertEqual(self.call("status")["iterations"], 2)
+
+    def blocked_stage(self, report):
+        self.start(stages=[dict(tasks=["code", "test"], scope=["src/"])] * 2)
+        def finish(args, prompt, work, *rest):
+            self.assertIn('"done":[1, 2]', prompt)
+            self.fake(args, prompt, work, *rest)
+            return 0, events(report), b""
+        with patch.object(p, "process", side_effect=finish):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(self.call("status")["executor_report"], report)
+        return self.root / ws.STATE / "runs" / Path(self.name).stem
+
+    def test_incomplete_done_and_local_review(self):
+        run = self.blocked_stage(REPORT)
+        before = self.call("status")
+        self.assertEqual(before["report"]["issues"], ["incomplete_done"])
+        self.assertEqual(before["report"]["expected_done"], [1, 2])
+        self.assertEqual(before["report"]["missing_done"], [2])
+        self.assertEqual(before["done"], [1])
+        del os.environ[p.KEY]
+        with self.assertRaisesRegex(p.Failure, "independent_report_required"):
+            self.call("review")
+        with self.assertRaisesRegex(p.Failure, "review_required"):
+            self.call("accept")
+        for bad in (REPORT, dict(REVIEW, status="blocked"), dict(REVIEW, done=[2]),
+                    dict(REVIEW, summary=" "), dict(REVIEW, tests="unverified"), dict(REVIEW, tests="failed")):
+            with self.assertRaises(p.Failure):
+                self.call("review", {"report": bad})
+        self.assertEqual(self.call("status"), before)
+        with patch.object(p, "run") as worker:
+            result = self.call("review", {"report": REVIEW})
+            worker.assert_not_called()
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["executor_report"], REPORT)
+        self.assertEqual(self.call("status")["done"], [1, 2])
+        self.assertEqual(self.call("status")["corrections"], 0)
+        self.assertEqual(self.file.read_bytes(), b"dirty\n")
+        self.assertEqual(self.call("accept")["status"], "ready")
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        history = json.loads((run / "state.json").read_bytes())["history"]
+        self.assertEqual(history[0]["executor_report"], REPORT)
+        self.assertEqual(history[0]["report"]["role"], "orchestrator")
+        self.assertEqual(history[0]["report"]["summary"], REVIEW["summary"])
+        self.assertEqual(self.call("status")["stage"], 1)
+
+    def test_partial_report_does_not_overwrite_checklist_or_hide_failed_tests(self):
+        self.start(stages=[dict(tasks=["code", "test"], scope=["src/"])])
+        report = dict(REPORT, tests="failed", build="skipped")
+        def finish(args, prompt, work, *rest):
+            progress = work / o.PROGRESS
+            progress.write_bytes(progress.read_bytes().replace(b"[ ]", b"[x]"))
+            self.fake(args, prompt, work, *rest)
+            return 0, events(report), b""
+        with patch.object(p, "process", side_effect=finish):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["report"]["issues"], ["incomplete_done", "failed_tests"])
+        self.assertEqual(result["report"]["missing_done"], [2])
+        self.assertEqual(self.call("status")["done"], [1, 2])
+        self.assertEqual(self.call("status")["executor_report"], report)
+
+    def test_unverified_result_requires_proof_and_preserves_claims(self):
+        self.start()
+        def edit(*args):
+            self.fake(*args)
+            return 0, b"\n".join(events(REPORT).splitlines()[2:]), b""
+        with patch.object(p, "process", side_effect=edit):
+            result = self.call("run")
+        self.assertEqual(result["report"]["tests"], "unverified")
+        self.assertEqual(self.call("status")["done"], [])
+        with self.assertRaisesRegex(p.Failure, "recheck_build"):
+            self.call("review", {"report": dict(REPORT, build="skipped")})
+        self.assertEqual(self.call("review", {"report": REPORT})["executor_report"], REPORT)
+
+    def test_legacy_blocked_requires_recheck_on_same_snapshot(self):
+        original = dict(REVIEW, tests="failed")
+        run = self.blocked_stage(original)
+        path = run / "state.json"
+        old = json.loads(path.read_bytes())
+        old["report"] = old.pop("executor_report")
+        ws.save(path, old)
+        self.assertEqual(self.call("status")["report"]["issues"], ["failed_tests"])
+        with self.assertRaisesRegex(p.Failure, "recheck_tests"):
+            self.call("review", {"report": dict(REVIEW, tests="skipped")})
+        work = run / "1/work"
+        (work / "extra").write_bytes(b"outside")
+        with self.assertRaisesRegex(p.Failure, "outside_scope"):
+            self.call("review", {"report": REVIEW})
+        (work / "extra").unlink()
+        target = work / "src/main.c"
+        target.write_bytes(b"tamper")
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("review", {"report": REVIEW})
+        target.write_bytes(b"edited\n")
+        self.file.write_bytes(b"project edited")
+        with self.assertRaisesRegex(p.Failure, "project_changed"):
+            self.call("review", {"report": REVIEW})
+        self.file.write_bytes(b"dirty\n")
+        self.assertEqual(json.loads(path.read_bytes()), old)
+        self.assertEqual(self.call("review", {"report": REVIEW})["executor_report"], original)
+        target.write_bytes(b"after review")
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("accept")
+        self.call("fix", {"feedback": "one more change"})
+        self.assertEqual(json.loads(path.read_bytes())["previous_reviews"][0]["executor_report"], original)
+
     def test_no_corrections(self):
         self.start("$orchestrator sol iterations=0 test")
         self.call("run")
@@ -361,6 +522,15 @@ class Runtime(unittest.TestCase):
             self.call("fix", {"feedback": "fix tests"})
         with self.assertRaisesRegex(p.Failure, "review_required"):
             self.call("accept")
+
+
+class CatalogNetwork(unittest.TestCase):
+    def test_safe_failure_details(self):
+        for exc, reason in [(TimeoutError(SECRET), "timeout"), (p.URLError(socket.gaierror(SECRET)), "dns"),
+                            (p.URLError(SECRET), "request_failed")]:
+            with patch.object(p, "urlopen", side_effect=exc), self.assertRaisesRegex(p.Failure, "network") as err:
+                p.catalog(MODEL, None)
+            self.assertEqual(err.exception.detail, {"source": "catalog", "reason": reason})
 
 
 if __name__ == "__main__":

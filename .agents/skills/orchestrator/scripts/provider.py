@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import ssl
 import sys
 import subprocess
 import tempfile
@@ -16,12 +18,25 @@ API = "https://openrouter.ai/api/v1"
 KEY = "OPENROUTER_API_KEY"
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 RETRY = {"network", "rate_limit", "overloaded"}
+NETWORK_ERRORS = {
+    "dns": r"\bdns\b|failed to lookup address|name or service not known|getaddrinfo",
+    "timeout": r"\b(?:timed? out|timeout)\b",
+    "refused": r"connection refused",
+    "disconnected": r"connection (?:reset|closed|aborted)|stream disconnected|broken pipe",
+    "tls": r"\btls\b|\bssl\b|certificate verify failed",
+    "request_failed": r"failed to connect|error sending request|network is unreachable",
+}
 
 
 class Failure(Exception):
     def __init__(self, code, detail="", delay=None):
         self.code, self.detail, self.delay = code, detail, delay
         super().__init__(code, detail)
+
+
+def network_reason(message):
+    # Return only fixed labels, never an exception, URL, event or CLI output.
+    return next((reason for reason, pattern in NETWORK_ERRORS.items() if re.search(pattern, message, re.I)), None)
 
 
 def classify(message):
@@ -34,11 +49,10 @@ def classify(message):
         (r"\b50[0234]\b", "overloaded"),
         (r"sandbox|package identity", "sandbox"),
         (r"\b(400|422)\b|unsupported|unknown field|unknown configuration", "incompatible"),
-        (r"connection refused|dns|failed to connect|error sending request", "network"),
     ]:
         if re.search(pattern, message, re.I):
             return code
-    return "cli_error"
+    return "network" if network_reason(message) else "cli_error"
 
 
 def check_model(entry, effort):
@@ -67,8 +81,16 @@ def catalog(model, effort, timeout=15):
             entries = json.load(response)["data"]
     except HTTPError as exc:
         raise Failure(classify(str(exc.code)), delay=exc.headers.get("Retry-After")) from None
-    except (TimeoutError, URLError, OSError):
-        raise Failure("network") from None
+    except OSError as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
+        for kind, reason in ((socket.gaierror, "dns"), (TimeoutError, "timeout"),
+                             (ConnectionRefusedError, "refused"), (ssl.SSLError, "tls"),
+                             (ConnectionError, "disconnected")):
+            if isinstance(cause, kind):
+                break
+        else:
+            reason = network_reason(str(cause)) or "request_failed"
+        raise Failure("network", dict(source="catalog", reason=reason)) from None
     for entry in entries:
         if entry["id"] == model:
             return check_model(entry, effort)
@@ -278,7 +300,12 @@ def interpret(code, stdout, stderr, stats):
                 delay = str(max(0, int(calendar.timegm(when) - time.time()) + 1))
             except ValueError:
                 pass
-        error = Failure(classify(message), delay=delay)
+        category = classify(message)
+        detail = ""
+        if category == "network":
+            detail = dict(source="cli", reason=network_reason(message), exit_code=code,
+                          partial=ran_tools or last is not None)
+        error = Failure(category, detail, delay=delay)
         error.partial = ran_tools or last is not None
         raise error
     if not last or completed is None:
