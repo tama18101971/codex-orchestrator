@@ -20,10 +20,12 @@ REPORT = dict(done=[1], status="done", summary="tested", build="passed", tests="
 REVIEW = dict(REPORT, done=[1, 2], summary="Both tasks verified, host pytest passed", build="skipped")
 
 
-def events(report):
-    return b"\n".join(json.dumps(item).encode() for item in [
-        dict(type="item.completed", item=dict(type="command_execution", command="pio run", exit_code=0)),
-        dict(type="item.completed", item=dict(type="command_execution", command="python test.py", exit_code=0)),
+def events(report, commands=None):
+    if commands is None:
+        commands = [dict(command="pio run", exit_code=0), dict(command="python test.py", exit_code=0)]
+    checks = [dict(type="item.completed", item=dict(type="command_execution", **command))
+              for command in commands]
+    return b"\n".join(json.dumps(item).encode() for item in checks + [
         dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(report))),
         dict(type="turn.completed", usage=dict(input_tokens=42, output_tokens=7, cached_input_tokens=0))])
 
@@ -161,16 +163,80 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.call("run")["status"], "review")
 
     def test_reading_a_test_is_not_running_it(self):
-        row = dict(commands=0, successful_commands=0, test_evidence=False)
-        def command(text, code=0):
-            p.evidence(dict(type="command_execution", command=text, exit_code=code), row)
-        command("Get-Content test.py")
-        command("echo pytest")
+        commands = ["Get-Content test.py", "echo pytest", 'echo "text; python -m pytest"',
+                    'python -c "import pytest"', "pytest --collect-only"]
+        row = {}
+        p.interpret(0, events(REPORT, [dict(command=text, exit_code=0) for text in commands]), b"", row)
         self.assertFalse(row["test_evidence"])
-        command('pwsh.exe -Command "python -B test.py"')
-        self.assertTrue(row["test_evidence"])
-        command("python -m unittest", 1)
+        self.assertEqual(row["check_results"], [])
+
+    def test_pytest_invocations_in_powershell(self):
+        commands = [
+            "& C:/project/.venv/Scripts/python.exe -m pytest -q tests\n# Keep the pytest exit status",
+            r'''"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "& 'C:\my project\venv\Scripts\python.exe' -I -B -m pytest -q tests/gui"''',
+            "$env:QT_QPA_PLATFORM = 'offscreen'\n$py = 'C:/my project/python.exe'; & $py -B -m pytest -q",
+            r".\.venv\Scripts\pytest.exe -q tests",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                row = {}
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertTrue(row["test_evidence"])
+                self.assertEqual(row["check_results"], [dict(
+                    command_index=1, kind="test", tool="pytest", exit_code=0, status="passed")])
+
+    def test_mixed_pytest_results_are_reported_and_require_review(self):
+        self.start()
+        report = dict(REPORT, build="skipped")
+        focused = dict(command=f"& 'C:/venv {SECRET}/python.exe' -B -m pytest tests/gui", exit_code=0)
+        full = dict(command="& C:/venv/python.exe -m pytest -q", exit_code=1,
+                    aggregated_output=f"bash.exe: *** fatal error - NtCreateDirectoryObject(msys): 0xC0000022\n{SECRET}")
+
+        def finish(*args):
+            self.fake(*args)
+            return 0, events(report, [focused, full, focused]), b""
+
+        with patch.object(p, "process", side_effect=finish):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["report"]["issues"], ["unverified_tests"])
+        checks = result["metrics"]["check_results"]
+        self.assertEqual(checks, [
+            dict(command_index=1, kind="test", tool="pytest", exit_code=0, status="passed", superseded_by=3),
+            dict(command_index=2, kind="test", tool="pytest", exit_code=1, status="failed",
+                 reason="windows_msys_access_denied"),
+            dict(command_index=3, kind="test", tool="pytest", exit_code=0, status="passed"),
+        ])
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertEqual(json.loads(journal)["check_results"], checks)
+        self.assertNotIn(SECRET.encode(), journal)
+        self.assertNotIn(b"NtCreateDirectoryObject", journal)
+        self.assertEqual(self.call("review", {"report": report})["status"], "review")
+
+    def test_retry_of_same_check_keeps_both_results(self):
+        for command in ['pwsh.exe -Command "python -B test.py"', "bash -lc 'python -m unittest'"]:
+            with self.subTest(command=command):
+                row = {}
+                commands = [dict(command=command, exit_code=code) for code in (1, 0)]
+                p.interpret(0, events(REPORT, commands), b"", row)
+                self.assertTrue(row["test_evidence"])
+                first, second = row["check_results"]
+                self.assertEqual((first["status"], first["superseded_by"], second["status"]), ("failed", 2, "passed"))
+
+    def test_compound_command_cannot_confirm_pytest(self):
+        row = {}
+        commands = [dict(command="pytest tests/gui; Write-Output finished", exit_code=0),
+                    dict(command="pytest -q | Out-String", exit_code=0),
+                    dict(command="pytest tests/gui; pytest tests/test_settings.py", exit_code=0),
+                    dict(command="pytest -q", exit_code=None)]
+        p.interpret(0, events(REPORT, commands), b"", row)
         self.assertFalse(row["test_evidence"])
+        self.assertEqual([(check["status"], check["exit_code"], check["reason"])
+                          for check in row["check_results"]], [
+            ("unverified", None, "combined_command"), ("unverified", None, "combined_command"),
+            ("unverified", None, "combined_command"), ("unverified", None, "combined_command"),
+            ("unverified", None, "missing_exit_code"),
+        ])
 
     def test_cost_delta_separate_from_request_cost(self):
         self.start()

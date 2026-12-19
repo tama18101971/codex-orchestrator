@@ -1,7 +1,7 @@
 """Isolated Codex exec transport for OpenRouter. No SDK or shared Codex session."""
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import signal
@@ -235,28 +235,145 @@ def key_usage():
     return None
 
 
-def evidence(item, stats):
+COMMAND_HEAD = re.compile(
+    r"""(?P<call>&\s*)?(?P<exe>'[^']*'|"[^"]*"|[^\s"';&|]+)(?:\s+(?P<args>.*))?""", re.S)
+SHELL_SCRIPT = re.compile(r"(?:-\S+\s+)*?-(?:command|[cl]+)\s+(.+)", re.I | re.S)
+# Skip quoted strings, PowerShell here-strings, escapes, and comments when splitting statements.
+SHELL_BOUNDARY = re.compile(
+    r"""@(['"])(?=\r?\n).*?^\1@
+    | '(?:''|[^'])*'
+    | "(?:[\\`].|[^"\\`])*"
+    | [\\`][;&|]
+    | (?<!\S)\#[^\r\n]*
+    | (?P<sep>[;\n]|&&|\|+|(?<![<>])&)""",
+    re.M | re.S | re.X)
+BUILD_CHECK = re.compile(
+    r"(?:(?:pio|platformio)\s+run|make|gcc|g\+\+|clang\+*|cargo build|"
+    r"cmake --build|dotnet build|add-type|npm run build)(?=\s|$)")
+TEST_CHECK = re.compile(
+    r"(?:(?:python[3.0-9]*|py)(?:\s+-[beiopsux]+)*\s+"
+    r"(?:-m\s+(?P<module>unittest|pytest)|(?P<script>[\w./\\-]*test[\w.-]*\.py))|"
+    r"pytest|ctest|(?:npm|cargo|dotnet|pio|platformio)\s+test|(?P<ps_script>test[\w.-]*\.ps1))(?=\s|$)")
+PYTEST_INFO = re.compile(r"(?:^|\s)(?:--collect-only|--co|--version|--help|-h|-V)(?=\s|$)")
+LITERAL_PATH = re.compile(r"""(?:'[^']*'|"[^"$`]*")""")
+
+
+def executable_name(token):
+    return PureWindowsPath(token.strip("'\"")).name.lower().removesuffix(".exe")
+
+
+def verification_commands(command):
+    script = command.strip()
+    head = COMMAND_HEAD.fullmatch(script)
+    shell = executable_name(head["exe"]) if head else ""
+    powershell = shell in ("powershell", "pwsh")
+    if powershell or shell in ("bash", "sh", "zsh", "dash"):
+        wrapper = SHELL_SCRIPT.fullmatch(head["args"] or "")
+        if wrapper:
+            script = wrapper[1].strip()
+            if script[0] in ("'", '"') and script.endswith(script[0]):
+                quote = script[0]
+                script = script[1:-1]
+                if quote == "'":
+                    script = script.replace("''", "'")
+                else:
+                    script = script.replace('\\"', '"').replace('`"', '"')
+
+    start = 0
+    statements = []
+    uses_shell_operator = False
+    for boundary in SHELL_BOUNDARY.finditer(script):
+        separator = boundary["sep"]
+        if not separator:
+            continue
+        statement = script[start:boundary.start()].strip()
+        if separator == "&" and not statement:
+            continue  # PowerShell call operator at the start of a statement.
+        if statement and not statement.startswith("#"):
+            statements.append(statement)
+        uses_shell_operator |= separator not in (";", "\n")
+        start = boundary.end()
+    statement = script[start:].strip()
+    if statement and not statement.startswith("#"):
+        statements.append(statement)
+
+    checks = []
+    literal_paths = {}
+    last_check = None
+    for index, statement in enumerate(statements):
+        assignment = re.fullmatch(r"\$(\w+)\s*=\s*(.+)", statement, re.S)
+        if assignment:
+            value = assignment[2]
+            literal_paths[assignment[1].lower()] = value if LITERAL_PATH.fullmatch(value) else ""
+            continue
+        head = COMMAND_HEAD.fullmatch(statement)
+        if not head:
+            continue
+        token = head["exe"]
+        if head["call"] and token.startswith("$"):
+            token = literal_paths.get(token[1:].lower(), "")
+        elif powershell and not head["call"] and token.startswith(("'", '"')):
+            continue
+        tool = executable_name(token)
+        args = head["args"] or ""
+        invocation = f"{tool} {args.lower()}"
+        if check := TEST_CHECK.match(invocation):
+            tool = check["module"] or ("test_script" if check["script"] or check["ps_script"] else tool)
+            if tool == "pytest" and PYTEST_INFO.search(args):
+                continue
+            checks.append(("test", tool))
+        elif BUILD_CHECK.match(invocation):
+            checks.append(("build", tool))
+        else:
+            continue
+        last_check = index
+
+    # The event exit code can describe a single final check preceded by setup statements.
+    attributable = len(checks) == 1 and last_check == len(statements) - 1 and not uses_shell_operator
+    return checks, attributable
+
+
+def evidence(item, stats, latest):
     if item.get("type") != "command_execution":
         return
     stats["commands"] += 1
-    successful = item.get("exit_code") == 0
+    exit_code = item.get("exit_code")
+    successful = exit_code == 0
     stats["successful_commands"] += int(successful)
-    command = (item.get("command") or "").lower()
+    command = (item.get("command") or "").strip()
     output = item.get("aggregated_output") or ""
-    if not successful and re.search(r"DLL relocation|перемещение системной DLL|system cannot execute the specified program", output, re.I):
-        stats["tool_error"] = "windows_executable_incompatible"
-    # Look for invocations, not a quoted filename in Get-Content or echo.
-    start = r"(?:^|[\n;&|]|-command\s+| -[lc]*c\s+)\s*['\"]?\s*(?:\.[\\/])?"
-    build = r"(?:(?:pio|platformio)\s+run|make|gcc|g\+\+|clang\+*|cargo build|cmake --build|dotnet build|add-type|npm run build)"
-    tests = r"(?:(?:python[3.0-9]*|py)(?:\s+-[bium]+)*\s+(?:\.[\\/])?(?:unittest|pytest|[\w./\\-]*test[\w.-]*\.py)|pytest|ctest|(?:npm|cargo|dotnet|pio|platformio)\s+test|test[\w.-]*\.ps1)"
-    for pattern, key in ((build, "build_evidence"), (tests, "test_evidence")):
-        if re.search(start + pattern + r"(?=\s|['\";&|]|$)", command):
-            stats[key] = successful and not re.search(r"\[FAILED\]|\*\*\* .*Error \d", output)
+    platform_error = None
+    if not successful:
+        if re.search(r"DLL relocation|перемещение системной DLL|system cannot execute the specified program",
+                     output, re.I):
+            platform_error = stats["tool_error"] = "windows_executable_incompatible"
+        elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
+            platform_error = "windows_msys_access_denied"
+    checks, attributable = verification_commands(command)
+    for index, (kind, tool) in enumerate(checks):
+        result = dict(command_index=stats["commands"], kind=kind, tool=tool,
+                      exit_code=exit_code if attributable else None)
+        if not attributable or exit_code is None:
+            result.update(status="unverified",
+                          reason="combined_command" if not attributable else "missing_exit_code")
+        else:
+            failed = not successful or re.search(r"\[FAILED\]|\*\*\* .*Error \d", output)
+            result["status"] = "failed" if failed else "passed"
+            if platform_error:
+                result["reason"] = platform_error
+        # Keep the original command in memory only to associate exact retries.
+        key = (command, index)
+        if previous := latest.get(key):
+            previous["superseded_by"] = result["command_index"]
+        latest[key] = result
+        stats["check_results"].append(result)
 
 
 def interpret(code, stdout, stderr, stats):
     # Raw output may contain source, command output and credentials. Never forward diagnostics.
-    stats.update(exit_code=code, commands=0, successful_commands=0, build_evidence=False, test_evidence=False)
+    stats.update(exit_code=code, commands=0, successful_commands=0, check_results=[],
+                 build_evidence=False, test_evidence=False)
+    latest = {}
     messages = [stderr.decode("utf-8", "replace")]
     last = completed = None
     failed = ran_tools = False
@@ -272,13 +389,16 @@ def interpret(code, stdout, stderr, stats):
         if kind in ("item.started", "item.completed"):
             item = event["item"]
             if kind == "item.completed":
-                evidence(item, stats)
+                evidence(item, stats, latest)
             if item["type"] in ("command_execution", "file_change", "mcp_tool_call"):
                 ran_tools = True
             if item["type"] == "agent_message" and kind == "item.completed":
                 last = item["text"]
         if kind == "turn.completed":
             completed = event.get("usage") or {}
+    for kind in ("build", "test"):
+        statuses = {check["status"] for check in latest.values() if check["kind"] == kind}
+        stats[kind + "_evidence"] = statuses == {"passed"}
     if completed is not None:
         for key in ("input_tokens", "output_tokens", "cached_input_tokens",
                     "reasoning_output_tokens", "cost"):
