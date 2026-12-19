@@ -1,4 +1,6 @@
-# Codex Orchestrator 0.3.1
+# Codex Orchestrator 0.4.0
+
+При [продолжении плана OpenRouter](docs/usage.md#от-задания-до-приёмки) можно закрепить или сменить `endpoint`. Новая настройка действует со следующего запуска исполнителя. Без явного выбора сохраняется прежний маршрут.
 
 В 0.3.1 исправлен учёт Pytest при запуске через абсолютный путь к Python в PowerShell. Если результат не подтверждён, причину можно посмотреть в `report.check_diagnostics`. [Как читать результаты проверок](docs/statistics.md#проверка-показаний).
 
@@ -17,6 +19,7 @@ $orchestrator provider=openrouter model=mistralai/mistral-5-flash effort=high --
 $orchestrator provider=openrouter model=z-ai/glm-5.3-flash endpoint=crusoe/fp4 effort=low -- Изучи README.md
 $orchestrator provider=openrouter model=recursive/flint-v1.1:free -- Проверь обработку таймера
 $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md
+$orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md endpoint=stepfun/fp8 iterations=4
 ```
 
 Модели в примерах зависят от каталога и доступа аккаунта. Явный выбор платной модели разрешает запросы для всей задачи, включая исправления. Для бесплатного запуска укажите доступный ID с `:free`. Автоматической замены модели нет. [Синтаксис команд](docs/usage.md) · [Настройка OpenRouter и проверка ключа](docs/openrouter.md)

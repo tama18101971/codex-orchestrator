@@ -89,8 +89,102 @@ class Runtime(unittest.TestCase):
                 o.parse(prefix + f" endpoint={bad} -- work")
         with self.assertRaisesRegex(p.Failure, "endpoint_requires_openrouter"):
             o.parse("$orchestrator sol endpoint=crusoe/fp4 work")
-        with self.assertRaisesRegex(p.Failure, "resume_only"):
-            o.parse("$orchestrator plan=plan.md endpoint=crusoe/fp4")
+        resume = "$orchestrator plan=plan.md endpoint=stepfun/fp8"
+        self.assertEqual(o.parse(resume + " iterations=4"),
+                         dict(plan="plan.md", endpoint="stepfun/fp8", iterations=4))
+        for bad in (" model=other", " provider=openrouter", " effort=low", " -- work"):
+            with self.assertRaisesRegex(p.Failure, "resume_only"):
+                o.parse(resume + bad)
+        for bad in ("", "a//b", "https://example.org", "a endpoint=b"):
+            with self.assertRaises(p.Failure):
+                o.parse("$orchestrator plan=plan.md endpoint=" + bad)
+
+    def test_resume_pins_legacy_plan_and_switches_after_fix(self):
+        self.start(stages=[dict(tasks=["part1"], scope=["src/"]), dict(tasks=["part2"], scope=["src/"])])
+        with patch.object(p, "process", side_effect=self.fake):
+            self.call("run")
+            self.call("accept")
+            self.call("run")
+            self.call("fix", {"feedback": "retry"})
+        plan = self.root / self.name
+        run = self.root / ws.STATE / "runs" / plan.stem
+        before = json.loads((run / "state.json").read_bytes())
+        self.assertNotIn("endpoint", before)
+        snapshot = (run / "2/work/src/main.c").read_bytes()
+        journal = self.root / ws.STATE / "stats/usage.jsonl"
+        previous = journal.read_bytes()
+        p.catalog.reset_mock()
+        with patch.object(p, "process") as worker:
+            p.catalog.return_value = dict(INFO, endpoint="stepfun/fp8")
+            self.call("resume", {"endpoint": "stepfun/fp8", "iterations": 4})
+            p.catalog.assert_called_once_with(MODEL, "high", endpoint="stepfun/fp8")
+            self.assertIn("endpoint=stepfun/fp8, iterations=4", plan.read_text(encoding="utf-8"))
+            p.catalog.return_value = dict(INFO, endpoint="crusoe/fp4")
+            result = o.handle(self.root, "resume", plan.stem, {"endpoint": "crusoe/fp4"})
+            self.assertEqual(result, self.call("status"))
+            self.assertEqual((result["stage"], result["corrections"], result["iterations"]), (1, 1, 4))
+            self.assertEqual(json.loads((run / "state.json").read_bytes()),
+                             dict(before, endpoint="crusoe/fp4", iterations=4))
+            self.assertEqual((run / "2/work/src/main.c").read_bytes(), snapshot)
+            self.assertEqual(journal.read_bytes(), previous)
+            worker.assert_not_called()
+
+    def test_resume_rejects_bad_route_without_partial_update(self):
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 effort=high -- work",
+                   stages=[dict(tasks=["part"], scope=["src/"])] * 2)
+        plan = self.root / self.name
+        state = self.root / ws.STATE / "runs" / plan.stem / "state.json"
+        before = state.read_bytes(), plan.read_bytes()
+        for bad in ({}, {"endpoint": None}, {"endpoint": ""}, {"endpoint": "a//b"},
+                    {"endpoint": "other", "iterations": -1}, {"model": "other", "endpoint": "other"}):
+            with self.assertRaises(p.Failure):
+                self.call("resume", bad)
+        p.catalog.assert_not_called()
+        for code in ("endpoint_unavailable", "network", "unsupported_effort", "tools_unavailable"):
+            p.catalog.side_effect = p.Failure(code, ["crusoe/fp4"])
+            with self.assertRaisesRegex(p.Failure, code) as err:
+                self.call("resume", {"endpoint": "other", "iterations": 4})
+            self.assertEqual(err.exception.detail, ["crusoe/fp4"])
+            self.assertEqual((state.read_bytes(), plan.read_bytes()), before)
+        self.assertEqual(self.call("status")["endpoint"], "crusoe/fp4")
+
+    def test_resume_endpoint_requires_active_openrouter_plan(self):
+        self.start("$orchestrator sol work")
+        with self.assertRaisesRegex(p.Failure, "endpoint_requires_openrouter"):
+            self.call("resume", {"endpoint": "stepfun/fp8"})
+        self.start()
+        with patch.object(p, "process", side_effect=self.fake):
+            self.call("run")
+            self.call("accept")
+        p.catalog.reset_mock()
+        with self.assertRaisesRegex(p.Failure, "already_complete"):
+            self.call("resume", {"endpoint": "stepfun/fp8"})
+        p.catalog.assert_not_called()
+
+    def test_resume_protects_plan_during_catalog_and_write_failure(self):
+        self.start(stages=[dict(tasks=["part"], scope=["src/"])] * 2)
+        plan = self.root / self.name
+        original = plan.read_bytes()
+        before = self.call("status")
+        def edit(*args, **kwargs):
+            plan.write_bytes(original + b"edit")
+            return dict(INFO, endpoint="stepfun/fp8")
+        p.catalog.side_effect = edit
+        with self.assertRaisesRegex(p.Failure, "plan_changed"):
+            self.call("resume", {"endpoint": "stepfun/fp8"})
+        self.assertEqual(plan.read_bytes(), original + b"edit")
+        plan.write_bytes(original)
+        self.assertEqual(self.call("status"), before)
+        p.catalog.side_effect = None
+        p.catalog.return_value = dict(INFO, endpoint="stepfun/fp8")
+        atomic = ws.atomic
+        def fail_plan(path, content):
+            if path == plan:
+                raise OSError("read-only plan")
+            atomic(path, content)
+        with patch.object(ws, "atomic", side_effect=fail_plan), self.assertRaises(OSError):
+            self.call("resume", {"endpoint": "stepfun/fp8", "iterations": 4})
+        self.assertEqual(self.call("status"), before)
 
     def test_endpoint_persists_across_fix_and_resume(self):
         tag = "crusoe/fp4"

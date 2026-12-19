@@ -90,6 +90,9 @@ class Loopback(unittest.TestCase):
     def test_pinned_worker(self):
         self.worker(True)
 
+    def test_resumed_worker_uses_new_endpoint(self):
+        self.worker(True, resume=True)
+
     @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("pytest") and not os.getenv("TEST_PIO_ROOT"),
                          "requires Windows with pytest and no PlatformIO fixture")
     def test_windows_pytest(self):
@@ -97,7 +100,7 @@ class Loopback(unittest.TestCase):
             with self.subTest(case=case):
                 self.worker(False, pytest=case)
 
-    def worker(self, pinned, pytest=False):
+    def worker(self, pinned, pytest=False, resume=False):
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.requests = []
             server.pytest = pytest
@@ -108,10 +111,14 @@ class Loopback(unittest.TestCase):
                         patch.object(p, "upstream", side_effect=lambda t: HTTPConnection(
                             "127.0.0.1", server.server_port, timeout=t)), \
                         patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET, "NO_PROXY": "127.0.0.1"}):
-                    route = f"endpoint={ENDPOINT}" if pinned else ""
+                    route = f"endpoint={ENDPOINT}" if pinned and not resume else ""
                     run = o.handle(root, "init", data={
                         "command": f"$orchestrator provider=openrouter model={MODEL} {route} effort=high -- Create demo.c",
                         "scope": ["demo.c"]})["id"]
+                    if resume:
+                        status = o.handle(root, "resume", run, {"endpoint": ENDPOINT, "iterations": 4})
+                        self.assertEqual(status["endpoint"], ENDPOINT)
+                        self.assertEqual(server.requests, [])
                     tools = []
                     if pytest:
                         (root / "test_demo.py").write_text("def test_demo(): assert 1 + 1 == 2\n")

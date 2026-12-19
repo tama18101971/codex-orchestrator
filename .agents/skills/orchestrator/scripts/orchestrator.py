@@ -21,7 +21,8 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.3.1"
+SKILL_VERSION = "0.4.0"
+RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
            "files", "added", "removed", "build", "tests", "confirmed_model", "confirmed_effort")
@@ -62,8 +63,10 @@ def parse(command):
     if "iterations" in params:
         params["iterations"] = iterations(params["iterations"])
     if params.get("plan", "auto") != "auto":
-        if params.keys() - {"plan", "iterations"} or task:
+        if params.keys() - {"plan"} - RESUME_OPTIONS or task:
             raise Failure("resume_only")
+        if "endpoint" in params:
+            provider.validate_endpoint(params["endpoint"])
         return params
     if not params.get("model") or not task:
         raise Failure("missing_model_or_task")
@@ -146,6 +149,47 @@ def persist(root, folder, state):
     ws.save(folder / "state.json", state)
     if len(state["stages"]) > 1:
         ws.atomic(ws.child(root, plan_name(state)), markdown(state))
+
+
+def resume(root, run, state, data):
+    if state["status"] == "complete":
+        raise Failure("already_complete")
+    if not isinstance(data, dict) or not data or data.keys() - RESUME_OPTIONS:
+        raise Failure("resume_only")
+    updated = state.copy()
+    if "iterations" in data:
+        limit = iterations(data["iterations"])
+        if limit < state["corrections"]:
+            raise Failure("below_corrections", state["corrections"])
+        updated["iterations"] = limit
+    if "endpoint" in data:
+        if state["provider"] != "openrouter":
+            raise Failure("endpoint_requires_openrouter")
+        tag = data["endpoint"]
+        provider.validate_endpoint(tag)
+        info = provider.catalog(state["model"], state["effort"], endpoint=tag)
+        if info.get("endpoint") != tag:
+            raise Failure("endpoint_unavailable", tag)
+        updated["endpoint"] = tag
+    if updated == state:
+        return state
+
+    # A catalog lookup can take several seconds. Don't overwrite a concurrent edit.
+    path = ws.child(run, "state.json")
+    original = path.read_bytes()
+    if json.loads(original) != state:
+        raise Failure("state_changed")
+    plan = ws.child(root, plan_name(state)) if len(state["stages"]) > 1 else None
+    if plan and plan.read_bytes() != markdown(state):
+        raise Failure("plan_changed")
+    ws.save(path, updated)
+    if plan:
+        try:
+            ws.atomic(plan, markdown(updated))
+        except OSError:
+            ws.atomic(path, original)
+            raise
+    return updated
 
 
 def assignment(state):
@@ -539,15 +583,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                 raise Failure("plan_changed")
         if action in ("status", "resume"):
             if action == "resume":
-                if state["status"] == "complete":
-                    raise Failure("already_complete")
-                if not isinstance(data, dict) or set(data) != {"iterations"}:
-                    raise Failure("bad_iterations")
-                limit = iterations(data["iterations"])
-                if limit < state["corrections"]:
-                    raise Failure("below_corrections", state["corrections"])
-                state["iterations"] = limit
-                persist(root, run, state)
+                state = resume(root, run, state, data)
             result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
             result["skill_version"] = SKILL_VERSION
