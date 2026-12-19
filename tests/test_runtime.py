@@ -235,6 +235,8 @@ class Runtime(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["report"]["issues"], ["no_changes", "unverified_build", "unverified_tests"])
         self.assertEqual(result["metrics"]["tests"], "unverified")
+        self.assertEqual(result["report"]["check_diagnostics"], {
+            "tests": ["no_completed_commands"], "build": ["no_completed_commands"]})
         with self.assertRaisesRegex(p.Failure, "review_required"):
             self.call("accept")
         with self.assertRaisesRegex(p.Failure, "no_changes"):
@@ -257,6 +259,9 @@ class Runtime(unittest.TestCase):
             r'''"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "& 'C:\my project\venv\Scripts\python.exe' -I -B -m pytest -q tests/gui"''',
             "$env:QT_QPA_PLATFORM = 'offscreen'\n$py = 'C:/my project/python.exe'; & $py -B -m pytest -q",
             r".\.venv\Scripts\pytest.exe -q tests",
+            r'''pwsh -Command '& ''C:\my project\python.exe'' -m pytest -q' ''',
+            r'''pwsh -Command "& `"C:\my project\python.exe`" -m pytest -q"''',
+            r'''pwsh -Command "& 'C:\my project\python.exe' -m pytest -q; exit $LASTEXITCODE"''',
         ]
         for command in commands:
             with self.subTest(command=command):
@@ -265,6 +270,50 @@ class Runtime(unittest.TestCase):
                 self.assertTrue(row["test_evidence"])
                 self.assertEqual(row["check_results"], [dict(
                     command_index=1, kind="test", tool="pytest", exit_code=0, status="passed")])
+
+    def test_codex_cli_quoted_powershell_events(self):
+        # Rendered argv from Codex exec --json, including adjacent quotes and doubled slashes.
+        prefix = r'''"C:\\Program Files\\PowerShell\\pwsh.exe" -Command '$env:PYTHONUTF8='"'1'
+"'$env:QT_QPA_PLATFORM = '"'offscreen'
+& 'C:\\Проект 1\\Scripts\\python.exe' -B -m pytest -q -p no:cacheprovider '''
+        commands = [dict(command=prefix + 'tests/gui"', exit_code=0),
+                    dict(command=prefix + 'tests; exit $LASTEXITCODE"', exit_code=5),
+                    dict(command=prefix + 'tests"', exit_code=1)]
+        row = {}
+        p.interpret(0, events(REPORT, commands), b"", row)
+        self.assertEqual([(c["command_index"], c["tool"], c["exit_code"], c["status"])
+                          for c in row["check_results"]],
+                         [(1, "pytest", 0, "passed"), (2, "pytest", 5, "failed"), (3, "pytest", 1, "failed")])
+        self.assertFalse(row["test_evidence"])
+
+    def test_unmatched_check_explained_without_command_text(self):
+        self.start(scope=[])
+        commands = [dict(command="echo pytest", exit_code=0),
+                    dict(command=f"""pwsh -Command 'python -m pytest {SECRET}""", exit_code=0)]
+        report = dict(REPORT, build="skipped")
+        with patch.object(p, "process", return_value=(0, events(report, commands), b"")):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["metrics"]["check_results"], [])
+        self.assertEqual(result["metrics"]["command_diagnostics"], [
+            dict(command_index=2, reason="ambiguous_shell_arguments", command_exit_code=0)])
+        self.assertEqual(self.call("status")["report"]["check_diagnostics"], {"tests": ["no_matching_command"]})
+        self.assertEqual(self.call("status")["executor_report"], report)
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertNotIn(SECRET.encode(), journal)
+        self.assertEqual(json.loads(journal)["check_diagnostics"], result["report"]["check_diagnostics"])
+
+    def test_exit_status_cannot_be_fabricated(self):
+        commands = [dict(command="& $unknown -m pytest -q", exit_code=0),
+                    dict(command="& 'C:/python.exe' -m pytest; exit 0", exit_code=0),
+                    dict(command="pytest tests", exit_code=False)]
+        row = {}
+        p.interpret(0, events(REPORT, commands), b"", row)
+        self.assertFalse(row["test_evidence"])
+        self.assertEqual([r["reason"] for r in row["check_results"]],
+                         ["unresolved_executable", "combined_command", "missing_exit_code"])
+        self.assertTrue(all(c["exit_code"] is None for c in row["check_results"]))
+        self.assertEqual(row["check_results"][1]["command_exit_code"], 0)
 
     def test_mixed_pytest_results_are_reported_and_require_review(self):
         self.start()
@@ -281,6 +330,7 @@ class Runtime(unittest.TestCase):
             result = self.call("run")
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["report"]["issues"], ["unverified_tests"])
+        self.assertEqual(result["report"]["check_diagnostics"], {"tests": ["windows_msys_access_denied"]})
         checks = result["metrics"]["check_results"]
         self.assertEqual(checks, [
             dict(command_index=1, kind="test", tool="pytest", exit_code=0, status="passed", superseded_by=3),
@@ -321,9 +371,12 @@ class Runtime(unittest.TestCase):
 
     def test_cost_delta_separate_from_request_cost(self):
         self.start()
+        version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+        self.assertEqual(self.call("status")["skill_version"], version)
         self.usage.side_effect = [1.01, 1.012]
         with patch.object(p, "process", side_effect=self.fake):
             metrics = self.call("run")["metrics"]
+        self.assertEqual(metrics["skill_version"], version)
         self.assertEqual(metrics["key_usage_delta_usd"], 0.002)
         self.assertIsNone(metrics["cost"])
 
@@ -421,6 +474,28 @@ class Runtime(unittest.TestCase):
         with patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt), \
                 patch.object(subprocess, "run"), self.assertRaisesRegex(p.Failure, "cancelled"):
             p.process([sys.executable, "-c", "pass"], "", self.root, {}, 1)
+
+    def test_timeout_keeps_completed_checks_but_never_confirms_report(self):
+        self.start()
+        commands = [dict(command=f"& 'C:/{SECRET}/python.exe' -m pytest", exit_code=0,
+                         aggregated_output=SECRET)]
+        stream = events(REPORT, commands).splitlines()[0] + b'\n{"type":"item.start'
+        def timeout(args, prompt, work, env, remaining):
+            return process([sys.executable, "-c",
+                            f"import time; print({stream!r}.decode(), flush=True); time.sleep(20)"],
+                           "", work, env, 1)
+        process = p.process
+        with patch.object(p, "process", side_effect=timeout), self.assertRaisesRegex(p.Failure, "timeout"):
+            self.call("run")
+        self.assertEqual(self.call("status")["status"], "interrupted")
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertNotIn(SECRET.encode(), journal)
+        row = json.loads(journal)
+        self.assertEqual(row["timeout_s"], 3600)
+        self.assertEqual(row["commands"], 1)
+        self.assertEqual(row["check_results"], [dict(
+            command_index=1, kind="test", tool="pytest", exit_code=0, status="passed")])
+        self.assertFalse(row["test_evidence"])
 
     def test_untrusted_progress_and_scope(self):
         self.start(stages=[dict(tasks=["test"], scope=[])] * 2)

@@ -1,4 +1,6 @@
-# Codex Orchestrator 0.3.0
+# Codex Orchestrator 0.3.1
+
+В 0.3.1 исправлен учёт Pytest при запуске через абсолютный путь к Python в PowerShell. Если результат не подтверждён, причину можно посмотреть в `report.check_diagnostics`. [Как читать результаты проверок](docs/statistics.md#проверка-показаний).
 
 Для OpenRouter можно [закрепить маршрут](docs/openrouter.md#выбор-endpoint) через `endpoint=crusoe/fp4`. Выбор сохраняется на всех этапах и при исправлениях. Без параметра действует стандартная маршрутизация OpenRouter.
 

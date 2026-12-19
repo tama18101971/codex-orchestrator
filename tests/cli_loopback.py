@@ -1,9 +1,11 @@
 """Opt-in real Codex CLI test. Only a loopback Responses fixture, no real key."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
+import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from threading import Thread
 from unittest.mock import patch
@@ -61,11 +63,18 @@ class Handler(BaseHTTPRequestHandler):
                 command = ("python -B -c \"print(2+2)\"\nif ($LASTEXITCODE) {throw 'python'}\n"
                            "pio run -e ch -s -j 6\nif ($LASTEXITCODE) {throw 'build'}\n"
                            "if (!(Test-Path .pio/build/ch/firmware.bin)) {throw 'missing firmware'}\n" + command)
+            if self.server.pytest:
+                python = sys.executable.replace("'", "''")
+                command += ("\n$env:QT_QPA_PLATFORM = 'offscreen'\n"
+                            f"& '{python}' -B -m pytest -q -p no:cacheprovider test_demo.py")
+                if self.server.pytest == "empty":
+                    command += " -k missing\nexit $LASTEXITCODE"
             item = dict(type="function_call", id="fc_mock", call_id="call_mock", name="exec_command",
                         arguments=json.dumps({"cmd": command, "yield_time_ms": 30000}))
         else:
+            report = dict(REPORT, build="skipped", tests="passed" if self.server.pytest else "skipped")
             item = dict(type="message", role="assistant", id="msg_mock",
-                        content=[dict(type="output_text", text=json.dumps(dict(REPORT, build="skipped", tests="skipped")))])
+                        content=[dict(type="output_text", text=json.dumps(report))])
         event("response.output_item.done", output_index=0, item=item)
         response = dict(id="resp_mock", status="completed", usage=dict(input_tokens=42, output_tokens=7, total_tokens=49))
         if self.headers.get("X-OpenRouter-Metadata") == "enabled":
@@ -81,9 +90,17 @@ class Loopback(unittest.TestCase):
     def test_pinned_worker(self):
         self.worker(True)
 
-    def worker(self, pinned):
+    @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("pytest") and not os.getenv("TEST_PIO_ROOT"),
+                         "requires Windows with pytest and no PlatformIO fixture")
+    def test_windows_pytest(self):
+        for case in ("pass", "empty"):
+            with self.subTest(case=case):
+                self.worker(False, pytest=case)
+
+    def worker(self, pinned, pytest=False):
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.requests = []
+            server.pytest = pytest
             Thread(target=server.serve_forever, daemon=True).start()
             root = Path(tmp).resolve()
             try:
@@ -96,6 +113,8 @@ class Loopback(unittest.TestCase):
                         "command": f"$orchestrator provider=openrouter model={MODEL} {route} effort=high -- Create demo.c",
                         "scope": ["demo.c"]})["id"]
                     tools = []
+                    if pytest:
+                        (root / "test_demo.py").write_text("def test_demo(): assert 1 + 1 == 2\n")
                     if os.environ.get("TEST_PIO_ROOT"):
                         self.assertEqual(os.name, "nt")
                         tools.append(Path(os.environ["TEST_PIO_ROOT"]).resolve())
@@ -124,6 +143,18 @@ class Loopback(unittest.TestCase):
                         self.assertNotIn(SECRET, json.dumps(body))
                     outputs = [i["output"] for i in body["input"] if i.get("type") == "function_call_output"]
                     self.assertIn("fixture-ok", str(outputs))
+                    if pytest == "empty":
+                        self.assertIn("1 deselected", str(outputs))
+                        self.assertEqual(result["metrics"]["check_results"], [
+                            dict(command_index=1, kind="test", tool="pytest", exit_code=5, status="failed")])
+                        self.assertEqual(result["status"], "blocked")
+                        self.assertEqual(result["report"]["check_diagnostics"], {"tests": ["nonzero_exit"]})
+                        return
+                    if pytest:
+                        self.assertIn("1 passed", str(outputs))
+                        self.assertEqual(result["metrics"]["check_results"], [
+                            dict(command_index=1, kind="test", tool="pytest", exit_code=0, status="passed")])
+                        self.assertEqual(result["status"], "review")
                     self.assertEqual(result["changes"]["paths"], ["demo.c"])
                     o.handle(root, "accept", run)
                     self.assertIn(b"main", (root / "demo.c").read_bytes())

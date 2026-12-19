@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -239,7 +240,16 @@ def process(args, prompt, work, env, timeout):
                     pass
             child.kill()
             child.wait()
-            raise Failure("timeout" if isinstance(exc, subprocess.TimeoutExpired) else "cancelled") from None
+            if isinstance(exc, KeyboardInterrupt):
+                raise Failure("cancelled") from None
+            # Windows may only deliver the buffered stdout after the pipes close.
+            try:
+                stdout, _ = child.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                stdout = exc.output or b""
+            error = Failure("timeout")
+            error.metrics = interrupted_checks(stdout)
+            raise error from None
         return child.returncode, stdout, stderr
 
 
@@ -316,13 +326,18 @@ def verification_commands(command):
         wrapper = SHELL_SCRIPT.fullmatch(head["args"] or "")
         if wrapper:
             script = wrapper[1].strip()
-            if script[0] in ("'", '"') and script.endswith(script[0]):
-                quote = script[0]
-                script = script[1:-1]
-                if quote == "'":
-                    script = script.replace("''", "'")
-                else:
-                    script = script.replace('\\"', '"').replace('`"', '"')
+            # Codex renders argv with POSIX quoting even for pwsh.exe. Adjacent
+            # single/double quoted fragments encode ONE argument to -Command.
+            # Decode only that layer. PowerShell syntax inside must stay intact.
+            if re.fullmatch(r"'(?:[^']|'')*'", script):
+                script = script[1:-1].replace("''", "'")
+            elif powershell and re.fullmatch(r'"(?:[^"]|`")*"', script) and '`"' in script:
+                script = script[1:-1].replace('`"', '"')
+            elif script.startswith(("'", '"')):
+                try:
+                    script, = shlex.split(script)
+                except ValueError:
+                    return [], "ambiguous_shell_arguments"
 
     start = 0
     statements = []
@@ -345,6 +360,7 @@ def verification_commands(command):
     checks = []
     literal_paths = {}
     last_check = None
+    unresolved = False
     for index, statement in enumerate(statements):
         assignment = re.fullmatch(r"\$(\w+)\s*=\s*(.+)", statement, re.S)
         if assignment:
@@ -362,7 +378,10 @@ def verification_commands(command):
         tool = executable_name(token)
         args = head["args"] or ""
         invocation = f"{tool} {args.lower()}"
-        if check := TEST_CHECK.match(invocation):
+        if not tool and head["call"] and re.match(r"(?:-[beiopsux]+\s+)*-m\s+pytest(?=\s|$)", args, re.I):
+            unresolved = True
+            checks.append(("test", "pytest"))
+        elif check := TEST_CHECK.match(invocation):
             tool = check["module"] or ("test_script" if check["script"] or check["ps_script"] else tool)
             if tool == "pytest" and PYTEST_INFO.search(args):
                 continue
@@ -373,9 +392,17 @@ def verification_commands(command):
             continue
         last_check = index
 
-    # The event exit code can describe a single final check preceded by setup statements.
-    attributable = len(checks) == 1 and last_check == len(statements) - 1 and not uses_shell_operator
-    return checks, attributable
+    # Only a final check (optionally forwarding its native status) owns the exit code.
+    if not checks:
+        return [], None
+    tail = statements[last_check + 1:]
+    forwards_exit = (len(tail) == 1 and (powershell or statements[last_check].startswith("&"))
+                     and re.fullmatch(r"exit\s+\$LASTEXITCODE", tail[0], re.I))
+    if len(checks) != 1 or uses_shell_operator or (tail and not forwards_exit):
+        return checks, "combined_command"
+    if unresolved:
+        return checks, "unresolved_executable"
+    return checks, None
 
 
 def evidence(item, stats, latest):
@@ -383,6 +410,8 @@ def evidence(item, stats, latest):
         return
     stats["commands"] += 1
     exit_code = item.get("exit_code")
+    if type(exit_code) is not int:
+        exit_code = None
     successful = exit_code == 0
     stats["successful_commands"] += int(successful)
     command = (item.get("command") or "").strip()
@@ -394,13 +423,17 @@ def evidence(item, stats, latest):
             platform_error = stats["tool_error"] = "windows_executable_incompatible"
         elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
             platform_error = "windows_msys_access_denied"
-    checks, attributable = verification_commands(command)
+    checks, reason = verification_commands(command)
+    if reason and not checks:
+        stats.setdefault("command_diagnostics", []).append(
+            dict(command_index=stats["commands"], reason=reason, command_exit_code=exit_code))
     for index, (kind, tool) in enumerate(checks):
         result = dict(command_index=stats["commands"], kind=kind, tool=tool,
-                      exit_code=exit_code if attributable else None)
-        if not attributable or exit_code is None:
-            result.update(status="unverified",
-                          reason="combined_command" if not attributable else "missing_exit_code")
+                      exit_code=None if reason else exit_code)
+        if reason or exit_code is None:
+            result.update(status="unverified", reason=reason or "missing_exit_code")
+            if reason:
+                result["command_exit_code"] = exit_code
         else:
             failed = not successful or re.search(r"\[FAILED\]|\*\*\* .*Error \d", output)
             result["status"] = "failed" if failed else "passed"
@@ -414,8 +447,23 @@ def evidence(item, stats, latest):
         stats["check_results"].append(result)
 
 
+def interrupted_checks(stdout):
+    """Keep only completed commands for diagnosis. A timeout cannot confirm a report."""
+    stats = dict(commands=0, successful_commands=0, check_results=[], build_evidence=False, test_evidence=False)
+    latest = {}
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+            if event.get("type") == "item.completed":
+                evidence(event["item"], stats, latest)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # The last event may be truncated.
+    return stats
+
+
 def interpret(code, stdout, stderr, stats):
     # Raw output may contain source, command output and credentials. Never forward diagnostics.
+    stats.pop("command_diagnostics", None)
     stats.update(exit_code=code, commands=0, successful_commands=0, check_results=[],
                  build_evidence=False, test_evidence=False)
     latest = {}
@@ -607,6 +655,7 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
     if os.environ[KEY] in prompt:
         raise Failure("secret_in_prompt")
     end = time.monotonic() + timeout
+    stats["timeout_s"] = timeout
     info = None
     for attempt in range(3):
         try:
@@ -646,6 +695,8 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                 stats["confirmed_provider"] = relay.provider_name
             return report
         except Failure as exc:
+            if exc.code == "timeout":
+                stats.update(getattr(exc, "metrics", {}))
             if (exc.code not in RETRY or attempt == 2 or getattr(exc, "partial", False)
                     or not unchanged()):
                 raise

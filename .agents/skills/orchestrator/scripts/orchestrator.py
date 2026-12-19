@@ -21,6 +21,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
+SKILL_VERSION = "0.3.1"
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
            "files", "added", "removed", "build", "tests", "confirmed_model", "confirmed_effort")
@@ -157,6 +158,8 @@ def assignment(state):
         access += (
             f"\nВ служебном {PROGRESS} отдельно разрешено менять только [ ] на [x] после каждого задания."
             "\nЗапускай каждую сборку и каждый набор тестов отдельным вызовом инструмента. "
+            "В PowerShell задай окружение перед проверкой и заверши вызов самой командой, "
+            "например & 'C:/venv/Scripts/python.exe' -B -m pytest -q. Без конвейеров и обработки вывода. "
             "В summary перечисли команды проверки с результатами в порядке запуска и укажи причины сбоев."
         )
     return f"""Выполни этап {state['stage']+1} самостоятельно в текущем рабочем каталоге.
@@ -175,7 +178,7 @@ def assignment(state):
 
 def stats_row(state):
     return dict.fromkeys(METRICS) | dict(
-        id=state["id"], stage=state["stage"] + 1, provider=state["provider"],
+        skill_version=SKILL_VERSION, id=state["id"], stage=state["stage"] + 1, provider=state["provider"],
         model=state["model"], endpoint=state.get("endpoint"), effort=state["effort"], role="executor",
         task_type=state["task_type"], corrections=state["corrections"], launches=0, retries=0)
 
@@ -219,6 +222,17 @@ def diagnose(state, report, issues):
         result.update(expected_done=list(range(1, count + 1)),
                       missing_done=list(range(len(report["done"]) + 1, count + 1)))
     return result
+
+
+def check_diagnostics(row, kind):
+    checks = [check for check in row["check_results"]
+              if check["kind"] == kind and "superseded_by" not in check]
+    if not checks:
+        if not row["commands"]:
+            return ["no_completed_commands"]
+        return ["no_matching_command"]
+    return sorted({check.get("reason", "nonzero_exit" if check["exit_code"] else "failure_in_output")
+                   for check in checks if check["status"] != "passed"})
 
 
 def independent_report(state, data):
@@ -456,9 +470,12 @@ def execute(root, run, state, action, data, timeout, tools):
     original = report
     if not native:
         report = report.copy()
-        for field, proof in (("build", "build_evidence"), ("tests", "test_evidence")):
-            if report[field] == "passed" and not row[proof]:
+        for field, kind in (("build", "build"), ("tests", "test")):
+            if report[field] == "passed" and not row[kind + "_evidence"]:
                 report[field] = "unverified"
+                row.setdefault("check_diagnostics", {})[field] = check_diagnostics(row, kind)
+        if "check_diagnostics" in row:
+            report["check_diagnostics"] = row["check_diagnostics"]
     try:
         issues.extend(validate_report(state, report))
     except Failure:
@@ -533,6 +550,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                 persist(root, run, state)
             result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
+            result["skill_version"] = SKILL_VERSION
             if "executor_report" in state:
                 result["executor_report"] = state["executor_report"]
             elif state["status"] == "blocked" and not state["report"].get("issues"):
@@ -543,6 +561,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
     parser.add_argument("action", choices=["init", "parse", "usage", "check", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
