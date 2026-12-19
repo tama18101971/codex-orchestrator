@@ -22,6 +22,7 @@ from urllib.request import urlopen
 
 API = "https://openrouter.ai/api/v1"
 KEY = "OPENROUTER_API_KEY"
+DEFAULT_TIMEOUT = 3600
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 RETRY = {"network", "rate_limit", "overloaded"}
 NETWORK_ERRORS = {
@@ -600,7 +601,7 @@ def route(info, env, stats, deadline):
             thread.join()
 
 
-def run(work, prompt, model, effort, stats, unchanged, timeout=1800, readonly=False, tools=(), endpoint=None):
+def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, readonly=False, tools=(), endpoint=None):
     if not os.environ.get(KEY, "").strip():
         raise Failure("missing_key")
     if os.environ[KEY] in prompt:

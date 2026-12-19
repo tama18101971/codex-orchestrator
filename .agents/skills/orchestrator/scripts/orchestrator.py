@@ -483,7 +483,7 @@ def execute(root, run, state, action, data, timeout, tools):
     return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row)
 
 
-def handle(root, action, name="", data=None, timeout=1800, tools=()):
+def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=()):
     if action == "parse":
         return parse(data["command"])
     if action == "usage":
@@ -546,7 +546,8 @@ def main():
     parser.add_argument("action", choices=["init", "parse", "usage", "check", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
+                        help="run timeout in seconds (default: %(default)s)")
     parser.add_argument("--quiet-progress", action="store_true", help="write progress only to progress.json")
     parser.add_argument("--independent", action="store_true", help="review a blocked stage using a report on stdin")
     parser.add_argument("--tool-dir", action="append", default=[], type=Path)

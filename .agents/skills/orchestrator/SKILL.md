@@ -59,10 +59,10 @@ description: По явной команде $orchestrator управляет о�
 
 Запускай `run ID --quiet-progress` с ожиданием завершения внутри инструмента без промежуточных обращений к модели. Сообщи пользователю путь `.codex-orchestrator/runs/ID/НОМЕР/progress.json` (НОМЕР = stage + 1). Скрипт обновляет файл каждые 30 секунд. Не опрашивай файл, status или каталог, не генерируй сообщения ожидания. При запросе пользователя проверь время обновления и номер попытки. idle_files_s измеряет время без изменений файлов, включая чек-лист. При чтении и тестах пауза нормальна.
 
-Если доступны functions.exec и tools.exec_command, используй один вызов с yield_time_ms больше тайм-аута run с запасом на подготовку и сохранение. Пример для стандартных 1800 секунд, подставь проверенный шестнадцатеричный ID.
+Если доступны functions.exec и tools.exec_command, используй один вызов с yield_time_ms больше тайм-аута run с запасом на подготовку и сохранение. Пример рассчитан на стандартный тайм-аут в один час. Подставь проверенный шестнадцатеричный ID.
 
 ```js
-// @exec: {"yield_time_ms": 2100000}
+// @exec: {"yield_time_ms": 3900000}
 let r = await tools.exec_command({cmd: "python -I -B .agents/skills/orchestrator/scripts/orchestrator.py run ID --quiet-progress", yield_time_ms: 30000})
 let output = r.output
 while (r.session_id != null) {
