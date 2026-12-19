@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/orchestrator/scripts"))
 import orchestrator as o
@@ -79,6 +80,86 @@ class Runtime(unittest.TestCase):
         for bad in ("sol model=a work", "sol iterations=-1 work", "provider=other a task", "a effort= work"):
             with self.assertRaises(p.Failure):
                 o.parse("$orchestrator " + bad)
+
+    def test_endpoint_syntax_and_provider(self):
+        prefix = f"$orchestrator provider=openrouter model={MODEL}"
+        self.assertEqual(o.parse(prefix + " endpoint=crusoe/fp4 -- work")["endpoint"], "crusoe/fp4")
+        for bad in ("", "https://example.org", "foo/", "a//b", "a,b", "../b", "a?b", "a endpoint=b"):
+            with self.assertRaises(p.Failure):
+                o.parse(prefix + f" endpoint={bad} -- work")
+        with self.assertRaisesRegex(p.Failure, "endpoint_requires_openrouter"):
+            o.parse("$orchestrator sol endpoint=crusoe/fp4 work")
+        with self.assertRaisesRegex(p.Failure, "resume_only"):
+            o.parse("$orchestrator plan=plan.md endpoint=crusoe/fp4")
+
+    def test_endpoint_persists_across_fix_and_resume(self):
+        tag = "crusoe/fp4"
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint={tag} effort=high -- work",
+                   stages=[dict(tasks=["part1"], scope=["src/"]), dict(tasks=["part2"], scope=["src/"])])
+        self.assertIn("endpoint=" + tag, (self.root / self.name).read_text(encoding="utf-8"))
+        p.catalog.return_value = dict(INFO, endpoint=tag, provider_name="Crusoe", quantization="fp4")
+        def local(args, prompt, work, env, timeout):
+            self.assertNotEqual(env[p.KEY], SECRET)
+            base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
+            self.assertTrue(base.startswith("http://127.0.0.1:"))
+            req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
+                          {"Authorization": "Bearer " + env[p.KEY]})
+            with urlopen(req, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+            return self.fake(args, prompt, work, env, timeout)
+        with patch.object(p, "process", side_effect=local), patch.object(p, "upstream") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.readline.return_value = b""
+            self.call("run")
+            self.call("fix", {"feedback": "retry"})
+            self.assertEqual(self.call("resume", {"iterations": 4})["endpoint"], tag)
+            self.call("run")
+            self.call("accept")
+            self.call("run")
+        self.assertEqual([c.kwargs["endpoint"] for c in p.catalog.call_args_list], [tag] * 3)
+        self.assertEqual(self.call("status")["endpoint"], tag)
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertEqual([json.loads(r)["endpoint"] for r in journal.splitlines()], [tag] * 3)
+        self.assertNotIn(SECRET.encode(), journal)
+
+    def test_pinned_run_requires_routed_response(self):
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 effort=high -- work")
+        p.catalog.return_value = dict(INFO, endpoint="crusoe/fp4", provider_name="Crusoe", quantization="fp4")
+        with patch.object(p, "process", side_effect=self.fake), self.assertRaisesRegex(p.Failure, "endpoint_unconfirmed"):
+            self.call("run")
+        self.assertEqual(self.call("status")["status"], "interrupted")
+
+    def test_missing_endpoint_never_launches(self):
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=missing -- work")
+        p.catalog.side_effect = p.Failure("endpoint_unavailable", ["crusoe/fp4"])
+        with patch.object(p, "process") as worker, self.assertRaisesRegex(p.Failure, "endpoint_unavailable"):
+            self.call("run")
+        worker.assert_not_called()
+        p.catalog.assert_called_once()
+
+    def test_pinned_route_rejects_mismatched_metadata(self):
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 -- work")
+        p.catalog.return_value = dict(INFO, endpoint="crusoe/fp4", provider_name="Crusoe", quantization="fp4")
+        def local(args, prompt, work, env, timeout):
+            base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
+            req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
+                          {"Authorization": "Bearer " + env[p.KEY]})
+            with urlopen(req, timeout=5) as response:
+                self.assertEqual(response.read(), b"")
+            return 1, b"", b"stream disconnected"
+        with patch.object(p, "process", side_effect=local) as worker, patch.object(p, "upstream") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            metadata = {"endpoints": {"available": [{"selected": True, "provider": "Other"}]}}
+            event = dict(type="response.completed", response=dict(openrouter_metadata=metadata))
+            response.readline.side_effect = [b"data: " + json.dumps(event).encode() + b"\n", b""]
+            with self.assertRaisesRegex(p.Failure, "endpoint_mismatch"):
+                self.call("run")
+            worker.assert_called_once()
+        self.assertEqual(self.call("status")["status"], "interrupted")
 
     def test_catalog(self):
         entry = dict(id=MODEL, pricing=dict(prompt="0", completion="0"), supported_parameters=["tools"])
@@ -591,6 +672,34 @@ class Runtime(unittest.TestCase):
 
 
 class CatalogNetwork(unittest.TestCase):
+    def test_endpoint_check(self):
+        model = "z-ai/glm-5.3-flash"
+        tag = "crusoe/fp4"
+        entry = dict(id=model, supported_parameters=["tools"], reasoning={"supported_efforts": ["high"]})
+        selected = dict(tag=tag, status=0, context_length=1234, quantization="fp4",
+                        provider_name="Crusoe", supported_parameters=["tools", "reasoning"])
+        def check(endpoint, **changes):
+            data = dict(id=model, endpoints=[dict(selected, **changes)])
+            with patch.object(p, "catalog_data", side_effect=[[entry], data]) as get:
+                info = o.handle(None, "check", data=dict(model=model, endpoint=endpoint, effort="high"))
+                self.assertEqual(get.call_args.args[0], f"/models/{model}/endpoints")
+                return info
+        self.assertEqual(check(tag)["context"], 1234)
+        for bad in ["crusoe", "crusoe/fp8"]:
+            with self.assertRaisesRegex(p.Failure, "endpoint_unavailable") as exc:
+                check(bad)
+            self.assertEqual(exc.exception.detail, [tag])
+        with self.assertRaisesRegex(p.Failure, "endpoint_unavailable"):
+            check(tag, status=1)
+        with self.assertRaisesRegex(p.Failure, "tools_unavailable"):
+            check(tag, supported_parameters=[])
+        with self.assertRaisesRegex(p.Failure, "unsupported_effort"):
+            check(tag, supported_parameters=["tools"])
+        model = MODEL
+        entry.update(id=MODEL, pricing=dict(prompt="0", completion="0"))
+        with self.assertRaisesRegex(p.Failure, "free_unconfirmed"):
+            check(tag, pricing=dict(prompt="0.1", completion="0"))
+
     def test_safe_failure_details(self):
         for exc, reason in [(TimeoutError(SECRET), "timeout"), (p.URLError(socket.gaierror(SECRET)), "dns"),
                             (p.URLError(SECRET), "request_failed")]:

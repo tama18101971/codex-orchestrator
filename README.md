@@ -1,4 +1,6 @@
-# Codex Orchestrator 0.2.3
+# Codex Orchestrator 0.3.0
+
+Для OpenRouter можно [закрепить маршрут](docs/openrouter.md#выбор-endpoint) через `endpoint=crusoe/fp4`. Выбор сохраняется на всех этапах и при исправлениях. Без параметра действует стандартная маршрутизация OpenRouter.
 
 Заблокированный этап OpenRouter можно [передать на ревью по независимым проверкам](docs/usage.md) через `review ID --independent`. Исходный отчёт сохранится. Для прерванного этапа доступны `review ID` и `fix ID`. При продолжении плана можно явно изменить лимит исправлений.
 
@@ -10,6 +12,7 @@
 $orchestrator luna Объясни устройство проекта
 $orchestrator provider=openai model=sol effort=high iterations=2 -- Реализуй UART
 $orchestrator provider=openrouter model=mistralai/mistral-5-flash effort=high -- Добавь тест переполнения
+$orchestrator provider=openrouter model=z-ai/glm-5.3-flash endpoint=crusoe/fp4 effort=low -- Изучи README.md
 $orchestrator provider=openrouter model=recursive/flint-v1.1:free -- Проверь обработку таймера
 $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md
 ```

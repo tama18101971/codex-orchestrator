@@ -1,5 +1,6 @@
 """Opt-in real Codex CLI test. Only a loopback Responses fixture, no real key."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import unittest
 
 from test_runtime import o, p, REPORT, SECRET
 
-MODEL = "fixture/cli-test"
+MODEL = "z-ai/glm-5.3-flash"
+ENDPOINT = "crusoe/fp4"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -18,6 +20,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == f"/api/v1/models/{MODEL}/endpoints":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": {"id": MODEL, "endpoints": [
+                dict(tag=ENDPOINT, status=0, provider_name="Crusoe", quantization="fp4",
+                     supported_parameters=["tools", "reasoning"])]}}).encode())
+            return
         if self.path != "/api/v1/models":
             self.send_error(404)
             return
@@ -58,21 +67,33 @@ class Handler(BaseHTTPRequestHandler):
             item = dict(type="message", role="assistant", id="msg_mock",
                         content=[dict(type="output_text", text=json.dumps(dict(REPORT, build="skipped", tests="skipped")))])
         event("response.output_item.done", output_index=0, item=item)
-        event("response.completed", response=dict(id="resp_mock", status="completed",
-                                                  usage=dict(input_tokens=42, output_tokens=7, total_tokens=49)))
+        response = dict(id="resp_mock", status="completed", usage=dict(input_tokens=42, output_tokens=7, total_tokens=49))
+        if self.headers.get("X-OpenRouter-Metadata") == "enabled":
+            response["openrouter_metadata"] = {"endpoints": {"available": [
+                {"provider": "Crusoe", "selected": True}]}}
+        event("response.completed", response=response)
 
 
 class Loopback(unittest.TestCase):
     def test_worker(self):
+        self.worker(False)
+
+    def test_pinned_worker(self):
+        self.worker(True)
+
+    def worker(self, pinned):
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.requests = []
             Thread(target=server.serve_forever, daemon=True).start()
             root = Path(tmp).resolve()
             try:
                 with patch.object(p, "API", f"http://127.0.0.1:{server.server_port}/api/v1"), \
+                        patch.object(p, "upstream", side_effect=lambda t: HTTPConnection(
+                            "127.0.0.1", server.server_port, timeout=t)), \
                         patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET, "NO_PROXY": "127.0.0.1"}):
+                    route = f"endpoint={ENDPOINT}" if pinned else ""
                     run = o.handle(root, "init", data={
-                        "command": f"$orchestrator provider=openrouter model={MODEL} effort=high -- Create demo.c",
+                        "command": f"$orchestrator provider=openrouter model={MODEL} {route} effort=high -- Create demo.c",
                         "scope": ["demo.c"]})["id"]
                     tools = []
                     if os.environ.get("TEST_PIO_ROOT"):
@@ -86,7 +107,15 @@ class Loopback(unittest.TestCase):
                     result = o.handle(root, "run", run, timeout=90, tools=tools)
                     self.assertFalse((root / "demo.c").exists())
                     self.assertEqual(len(server.requests), 2)
+                    if pinned:
+                        self.assertEqual(result["metrics"]["routed_requests"], 2)
+                        self.assertEqual(result["metrics"]["confirmed_provider"], "Crusoe")
                     for body, auth in server.requests:
+                        if pinned:
+                            self.assertEqual(body["provider"], dict(only=[ENDPOINT], order=[ENDPOINT],
+                                                                   allow_fallbacks=False))
+                        else:
+                            self.assertNotIn("provider", body)
                         self.assertTrue(auth)
                         self.assertEqual(body["model"], MODEL)
                         self.assertEqual(body["reasoning"]["effort"], "high")

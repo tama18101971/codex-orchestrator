@@ -55,7 +55,7 @@ def parse(command):
         else:
             task = command[match.end() + token.start():]
             break
-        if key not in ("model", "provider", "iterations", "effort", "plan") or key in params or not value:
+        if key not in ("model", "provider", "endpoint", "iterations", "effort", "plan") or key in params or not value:
             raise Failure("bad_parameter")
         params[key] = value
     if "iterations" in params:
@@ -70,8 +70,12 @@ def parse(command):
     if params.setdefault("provider", "openai") not in ("openai", "openrouter"):
         raise Failure("bad_provider")
     if params["provider"] == "openai":
+        if "endpoint" in params:
+            raise Failure("endpoint_requires_openrouter")
         params.setdefault("effort", "high")
     else:
+        if "endpoint" in params:
+            provider.validate_endpoint(params["endpoint"])
         params.setdefault("effort", None)
         if params["model"].startswith("-"):
             raise Failure("bad_model")
@@ -116,9 +120,10 @@ def checklist(state):
 
 
 def markdown(state):
+    endpoint = f"endpoint={state['endpoint']}, " if state.get("endpoint") else ""
     lines = ["# " + state["task"].replace("\n", "\n    "), "",
              f"Исполнитель {state['provider']} / {state['model']}, effort={state['effort'] or 'default'}, "
-             f"iterations={state['iterations']}", "", f"Статус — {state['status']}"]
+             f"{endpoint}iterations={state['iterations']}", "", f"Статус — {state['status']}"]
     for i, stage in enumerate(state["stages"]):
         if "read_scope" in stage:
             lines.extend(["", f"Дополнительно для чтения на этапе {i+1} — " + ", ".join(stage["read_scope"])])
@@ -171,7 +176,7 @@ def assignment(state):
 def stats_row(state):
     return dict.fromkeys(METRICS) | dict(
         id=state["id"], stage=state["stage"] + 1, provider=state["provider"],
-        model=state["model"], effort=state["effort"], role="executor",
+        model=state["model"], endpoint=state.get("endpoint"), effort=state["effort"], role="executor",
         task_type=state["task_type"], corrections=state["corrections"], launches=0, retries=0)
 
 
@@ -298,7 +303,7 @@ def external(root, folder, state, row, timeout, tools):
         try:
             report = provider.run(sandbox, assignment(state), state["model"], state["effort"],
                                   row, lambda: ws.index(sandbox) == original,
-                                  timeout, state["readonly"], tools)
+                                  timeout, state["readonly"], tools, endpoint=state.get("endpoint"))
         finally:
             stop.set()
             watcher.join()
@@ -486,10 +491,10 @@ def handle(root, action, name="", data=None, timeout=1800, tools=()):
             raise Failure("missing_key")
         return {"key_usage_usd": provider.key_usage()}
     if action == "check":
-        return provider.catalog(data["model"], data.get("effort"))
+        return provider.catalog(data["model"], data.get("effort"), endpoint=data.get("endpoint"))
     with ws.lock(root):
         if action in ("record", "experiment"):
-            fields = (*METRICS, "id", "stage", "provider", "model", "effort", "role",
+            fields = (*METRICS, "id", "stage", "provider", "model", "endpoint", "effort", "role",
                       "task_type", "result", "mode", "revision", "quality", "plus_usage")
             row = {key: data.get(key) for key in fields}
             if row["role"] not in ("executor", "orchestrator") or row["provider"] not in ("openai", "openrouter"):
@@ -526,7 +531,7 @@ def handle(root, action, name="", data=None, timeout=1800, tools=()):
                     raise Failure("below_corrections", state["corrections"])
                 state["iterations"] = limit
                 persist(root, run, state)
-            result = {k: state.get(k) for k in ("id", "provider", "model", "effort", "stage", "status",
+            result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
             if "executor_report" in state:
                 result["executor_report"] = state["executor_report"]

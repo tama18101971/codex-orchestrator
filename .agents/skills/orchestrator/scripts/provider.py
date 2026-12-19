@@ -1,8 +1,12 @@
 """Isolated Codex exec transport for OpenRouter. No SDK or shared Codex session."""
+from contextlib import contextmanager, closing
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -10,8 +14,10 @@ import ssl
 import sys
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import urlopen
 
 API = "https://openrouter.ai/api/v1"
@@ -75,10 +81,15 @@ def check_model(entry, effort):
                 structured="structured_outputs" in params)
 
 
-def catalog(model, effort, timeout=15):
+def validate_endpoint(endpoint):
+    if not isinstance(endpoint, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*", endpoint):
+        raise Failure("bad_endpoint")
+
+
+def catalog_data(path, timeout):
     try:
-        with urlopen(API + "/models", timeout=timeout) as response:
-            entries = json.load(response)["data"]
+        with urlopen(API + path, timeout=timeout) as response:
+            return json.load(response)["data"]
     except HTTPError as exc:
         raise Failure(classify(str(exc.code)), delay=exc.headers.get("Retry-After")) from None
     except OSError as exc:
@@ -91,10 +102,44 @@ def catalog(model, effort, timeout=15):
         else:
             reason = network_reason(str(cause)) or "request_failed"
         raise Failure("network", dict(source="catalog", reason=reason)) from None
-    for entry in entries:
-        if entry["id"] == model:
-            return check_model(entry, effort)
-    raise Failure("model_unavailable")
+
+
+def catalog(model, effort, timeout=15, endpoint=None):
+    if endpoint is not None:
+        validate_endpoint(endpoint)
+    deadline = time.monotonic() + timeout
+    entries = catalog_data("/models", timeout)
+    entry = next((e for e in entries if e["id"] == model), None)
+    if entry is None:
+        raise Failure("model_unavailable")
+    info = check_model(entry, effort)
+    if endpoint is None:
+        return info
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Failure("timeout")
+    data = catalog_data("/models/" + quote(model, safe="/:") + "/endpoints", remaining)
+    if data.get("id") != model:
+        raise Failure("model_unavailable")
+    available = {e["tag"]: e for e in data["endpoints"] if e.get("tag") and e.get("status") == 0}
+    if endpoint not in available:
+        raise Failure("endpoint_unavailable", sorted(available))
+    selected = available[endpoint]
+    params = selected.get("supported_parameters") or []
+    if "tools" not in params:
+        raise Failure("tools_unavailable", endpoint)
+    if not {"reasoning", "reasoning_effort"}.intersection(params):
+        info["efforts"] = []
+        if effort is not None:
+            raise Failure("unsupported_effort", [])
+    if model.endswith(":free"):
+        check_model(dict(entry, pricing=selected.get("pricing") or {}), None)
+    info.update(endpoint=endpoint, provider_name=selected.get("provider_name"),
+                quantization=selected.get("quantization"), structured="structured_outputs" in params)
+    for key, field in (("context", "context_length"), ("max_output", "max_completion_tokens")):
+        if limit := selected.get(field):
+            info[key] = min(info[key] or limit, limit)
+    return info
 
 
 def isolated_env(directory):
@@ -137,7 +182,7 @@ def tool_settings(work, tools, fs, readonly):
     return {"shell_environment_policy.set." + k: v for k, v in variables.items()}
 
 
-def arguments(work, info, effort, readonly=False, tools=()):
+def arguments(work, info, effort, readonly=False, tools=(), base_url=None):
     binary = shutil.which("codex")
     if not binary or Path(binary).suffix.lower() in (".cmd", ".bat"):
         raise Failure("codex_binary_required")
@@ -153,7 +198,7 @@ def arguments(work, info, effort, readonly=False, tools=()):
         "shell_environment_policy.inherit": "core",
         "shell_environment_policy.filters.OPENROUTER_API_KEY": "exclude",
         "model_provider": "openrouter", "model_providers.openrouter.name": "OpenRouter",
-        "model_providers.openrouter.base_url": API, "model_providers.openrouter.env_key": KEY,
+        "model_providers.openrouter.base_url": base_url or API, "model_providers.openrouter.env_key": KEY,
         "model_providers.openrouter.wire_api": "responses",
         "model_providers.openrouter.supports_websockets": False,
         "model_providers.openrouter.request_max_retries": 0,
@@ -219,7 +264,6 @@ def key_usage():
     # Key-wide counter only. Never send credentials to a test server or redirect.
     if API != "https://openrouter.ai/api/v1":
         return None
-    import http.client
     conn = http.client.HTTPSConnection("openrouter.ai", timeout=4)
     try:
         conn.request("GET", "/api/v1/key", headers={"Authorization": "Bearer " + os.environ[KEY]})
@@ -446,7 +490,117 @@ def interpret(code, stdout, stderr, stats):
     return {k: report[k] for k in ("status", "done", "summary", "build", "tests")}
 
 
-def run(work, prompt, model, effort, stats, unchanged, timeout=1800, readonly=False, tools=()):
+def upstream(timeout):
+    return http.client.HTTPSConnection("openrouter.ai", timeout=timeout)
+
+
+def selected_provider(line):
+    """Only trust routing metadata from the outer Responses event."""
+    if not line.startswith(b"data:") or b"openrouter_metadata" not in line:
+        return None
+    try:
+        event = json.loads(line[5:])
+        if event["type"] == "response.completed":
+            endpoints = event["response"]["openrouter_metadata"]["endpoints"]["available"]
+            names = [e["provider"] for e in endpoints if e.get("selected") is True]
+            if len(names) == 1 and isinstance(names[0], str):
+                return names[0]
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
+
+
+class RoutedResponses(BaseHTTPRequestHandler):
+    """One local CLI, one model, one fixed upstream path. No access logs or redirects."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        server = self.server
+        self.connection.settimeout(30)
+        if server.mismatch or self.path != "/v1/responses" or not secrets.compare_digest(
+                self.headers.get("Authorization", "").encode(), server.authorization):
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 64 * 1024 * 1024 or self.headers.get("Transfer-Encoding"):
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or body.get("model") != server.model or "models" in body:
+                raise ValueError
+        except (ValueError, RecursionError):
+            self.send_error(400)
+            return
+        body["provider"] = {"only": [server.endpoint], "order": [server.endpoint], "allow_fallbacks": False}
+        payload = json.dumps(body).encode()
+        headers = {"Authorization": "Bearer " + os.environ[KEY], "Content-Type": "application/json",
+                   "Accept": "text/event-stream", "X-OpenRouter-Metadata": "enabled"}
+        remaining = server.deadline - time.monotonic()
+        if remaining <= 0:
+            self.send_error(504)
+            return
+        started = False
+        try:
+            with closing(upstream(remaining)) as conn:
+                conn.request("POST", "/api/v1/responses", payload, headers)
+                response = conn.getresponse()
+                server.stats["routed_requests"] += 1
+                if response.status == 200:
+                    server.stats["routed_ok"] += 1
+                if 300 <= response.status < 400:
+                    self.send_error(400)
+                    return
+                self.send_response(response.status)
+                for name in ("Content-Type", "Retry-After"):
+                    if value := response.getheader(name):
+                        self.send_header(name, value)
+                self.end_headers()
+                started = True
+                while line := response.readline(8 * 1024 * 1024):
+                    if server.provider_name and (name := selected_provider(line)):
+                        if name != server.provider_name:
+                            server.mismatch = True
+                            return
+                        server.stats["provider_confirmations"] += 1
+                    self.wfile.write(line)
+        except (OSError, http.client.HTTPException) as exc:
+            server.network_error = network_reason(str(exc)) or "request_failed"
+            if not started:
+                self.send_error(502)
+
+
+@contextmanager
+def route(info, env, stats, deadline):
+    # Codex CLI cannot add provider routing to the JSON body itself.
+    if "endpoint" not in info:
+        yield None, None
+        return
+    with ThreadingHTTPServer(("127.0.0.1", 0), RoutedResponses) as server:
+        token = secrets.token_urlsafe(32)
+        env[KEY] = token
+        server.authorization = ("Bearer " + token).encode()
+        server.model = info["model"]
+        server.endpoint = info["endpoint"]
+        server.provider_name = info["provider_name"]
+        server.mismatch = False
+        server.deadline = deadline
+        server.stats = stats
+        server.network_error = None
+        stats.setdefault("routed_requests", 0)
+        stats.setdefault("routed_ok", 0)
+        stats.setdefault("provider_confirmations", 0)
+        thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1", server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def run(work, prompt, model, effort, stats, unchanged, timeout=1800, readonly=False, tools=(), endpoint=None):
     if not os.environ.get(KEY, "").strip():
         raise Failure("missing_key")
     if os.environ[KEY] in prompt:
@@ -459,16 +613,37 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=1800, readonly=Fa
             if remaining <= 0:
                 raise Failure("timeout")
             if info is None:
-                info = catalog(model, effort, min(15, remaining))
+                info = catalog(model, effort, min(15, remaining), endpoint=endpoint)
                 stats.update(catalog_model=info["model"], catalog_efforts=info.get("efforts"))
+                if endpoint is not None:
+                    if info.get("endpoint") != endpoint:
+                        raise Failure("endpoint_unavailable", endpoint)
+                    stats.update(endpoint=endpoint, catalog_provider=info["provider_name"],
+                                 catalog_quantization=info["quantization"])
             if len(prompt.encode()) > min(65536, info.get("context") or 65536):
                 raise Failure("prompt_too_large")
             with tempfile.TemporaryDirectory(prefix="worker-config-") as directory:
-                args = arguments(work, info, effort, readonly, tools)
-                stats["launches"] += 1
-                result = process(args, prompt, work, isolated_env(directory),
-                                 max(0, end - time.monotonic()))
-            return interpret(*result, stats)
+                env = isolated_env(directory)
+                before = stats.get("routed_ok", 0)
+                with route(info, env, stats, end) as (base_url, relay):
+                    args = arguments(work, info, effort, readonly, tools, base_url)
+                    stats["launches"] += 1
+                    result = process(args, prompt, work, env, max(0, end - time.monotonic()))
+            if relay and relay.mismatch:
+                raise Failure("endpoint_mismatch", endpoint)
+            try:
+                report = interpret(*result, stats)
+            except Failure as exc:
+                if relay and relay.network_error and exc.code in ("overloaded", "network", "cli_error"):
+                    error = Failure("network", dict(source="relay", reason=relay.network_error))
+                    error.partial = getattr(exc, "partial", False) or stats["routed_ok"] > before
+                    raise error from None
+                raise
+            if relay and stats["routed_ok"] == before:
+                raise Failure("endpoint_unconfirmed", endpoint)
+            if relay and stats["provider_confirmations"] == stats["routed_ok"]:
+                stats["confirmed_provider"] = relay.provider_name
+            return report
         except Failure as exc:
             if (exc.code not in RETRY or attempt == 2 or getattr(exc, "partial", False)
                     or not unchanged()):

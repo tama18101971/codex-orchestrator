@@ -5,6 +5,7 @@
 | Параметр | Правило |
 | --- | --- |
 | provider | openai по умолчанию или openrouter |
+| endpoint | Только для openrouter. Один точный [тег маршрута](openrouter.md#выбор-endpoint) модели. При продолжении плана используется сохранённый тег |
 | model | Одна позиционная модель или model=ID. Для OpenRouter нужен полный ID |
 | effort | Для openai по умолчанию high, если доступен. Для openrouter отсутствие параметра передаёт выбор модели. Явный уровень проверяется |
 | iterations | Число дополнительных исправлений после ревью каждого этапа, по умолчанию 3. При 0 разрешено только исходное задание |
@@ -16,6 +17,7 @@
 ```text
 $orchestrator model=luna iterations=0 -- Только чтение. Объясни структуру проекта
 $orchestrator provider=openrouter model=deepseek/deepseek-v3.2 -- Добавь модульные тесты
+$orchestrator provider=openrouter model=z-ai/glm-5.3-flash endpoint=crusoe/fp4 iterations=2 -- Проверь обработку таймера
 $orchestrator provider=openrouter model=mistralai/mistral-5-flash effort=max -- Исправь расчёт таймера
 ```
 
