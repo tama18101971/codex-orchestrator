@@ -21,7 +21,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.4.0"
+SKILL_VERSION = "0.5.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -205,6 +205,8 @@ def assignment(state):
             "В PowerShell задай окружение перед проверкой и заверши вызов самой командой, "
             "например & 'C:/venv/Scripts/python.exe' -B -m pytest -q. Без конвейеров и обработки вывода. "
             "В summary перечисли команды проверки с результатами в порядке запуска и укажи причины сбоев."
+            " Если обязательная проверка недоступна из-за изоляции, укажи status=blocked, "
+            "для этой проверки skipped и опиши ограничение в summary, чтобы её можно было повторить локально."
         )
     return f"""Выполни этап {state['stage']+1} самостоятельно в текущем рабочем каталоге.
 {access}
@@ -287,12 +289,39 @@ def independent_report(state, data):
     if not report["summary"].strip():
         issues.append("summary_required")
     for field in ("build", "tests"):
-        if state["report"][field] in ("failed", "unverified") and report[field] != "passed":
+        if (state["report"].get("status") != "interrupted"
+                and state["report"][field] in ("failed", "unverified") and report[field] != "passed"):
             issues.append("recheck_" + field)
     if issues:
         raise Failure("independent_checks_required", issues)
     return {k: report[k] for k in ("status", "done", "summary", "build", "tests")} | dict(
         role="orchestrator", timestamp=datetime.now(timezone.utc).isoformat())
+
+
+def local_verification(state, data, changes):
+    if not isinstance(data, dict) or data.get("digest") != changes["digest"]:
+        raise Failure("review_changed")
+    report = independent_report(state, data)
+    reason, checks = data.get("reason"), data.get("checks")
+    if not isinstance(reason, str) or not reason.strip() or not isinstance(checks, list) or not checks:
+        raise Failure("invalid_local_checks")
+    results = []
+    for check in checks:
+        if (not isinstance(check, dict) or check.get("kind") not in ("build", "tests", "other")
+                or not isinstance(check.get("command"), str) or not check["command"].strip()
+                or not isinstance(check.get("summary"), str) or not check["summary"].strip()
+                or type(check.get("exit_code")) is not int):
+            raise Failure("invalid_local_checks")
+        if check["exit_code"] != 0:
+            raise Failure("local_check_failed", len(results) + 1)
+        if check["kind"] != "other" and report[check["kind"]] != "passed":
+            raise Failure("invalid_local_checks")
+        results.append({k: check[k] for k in ("kind", "command", "exit_code", "summary")})
+    for kind in ("build", "tests"):
+        if report[kind] == "passed" and not any(check["kind"] == kind for check in results):
+            raise Failure("missing_local_check", kind)
+    report["local_verification"] = dict(digest=changes["digest"], reason=reason, checks=results)
+    return report
 
 
 def included(stage):
@@ -397,8 +426,10 @@ def execute(root, run, state, action, data, timeout, tools):
     phase = state["status"]
     stage = state["stages"][index]
     scope = [] if state["readonly"] else stage["scope"]
-    if action == "review":
-        if native or phase not in ("interrupted", "blocked"):
+    if action in ("review", "verify"):
+        local = action == "verify"
+        allowed = ("blocked", "review") if local else ("interrupted", "blocked")
+        if native or phase not in allowed:
             raise Failure("invalid_phase", phase)
         if phase == "interrupted" and data is not None:
             raise Failure("invalid_phase", phase)
@@ -406,14 +437,15 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("no_snapshot")
         ws.verify_base(root, folder / "base", included(stage))
         changes = ws.changes(folder, scope)
-        if not changes["paths"]:
+        if not changes["paths"] and (not local or scope):
             raise Failure("no_changes")
-        if phase == "blocked":
+        if phase == "blocked" or local:
             if changes != state.get("changes"):
                 raise Failure("review_changed")
-            report = independent_report(state, data)
+            report = local_verification(state, data, changes) if local else independent_report(state, data)
             # Older runs have only the original report in state["report"].
-            state.setdefault("executor_report", state["report"])
+            if state["report"].get("status") != "interrupted" and state["report"].get("role") != "orchestrator":
+                state.setdefault("executor_report", state["report"])
             state["done"] = report["done"]
         else:
             report = dict(status="interrupted", done=state["done"], build="unverified", tests="unverified",
@@ -450,10 +482,10 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("feedback_required")
         if state["corrections"] >= state["iterations"]:
             raise Failure("correction_limit", dict(iterations=state["iterations"], corrections=state["corrections"]))
-        if phase == "review" and "executor_report" in state:
+        if phase == "review" and ("executor_report" in state or "local_verification" in state["report"]):
             state.setdefault("previous_reviews", []).append(dict(
                 stage=index + 1, attempt=state["attempt"], changes=state["changes"],
-                report=state["report"], executor_report=state["executor_report"]))
+                report=state["report"], executor_report=state.get("executor_report")))
         state.update(corrections=state["corrections"] + 1, feedback=data["feedback"], status="ready")
         persist(root, run, state)
         return {"status": "ready"}
@@ -599,7 +631,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
     parser.add_argument("action", choices=["init", "parse", "usage", "check", "status", "resume", "run", "report",
-                                          "fix", "diff", "review", "accept", "record", "experiment"])
+                                          "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
                         help="run timeout in seconds (default: %(default)s)")
@@ -617,7 +649,8 @@ def main():
         data = None
         if args.independent and args.action != "review":
             raise Failure("review_required")
-        if args.independent or args.action in ("init", "report", "parse", "check", "resume", "fix", "record", "experiment"):
+        if args.independent or args.action in (
+                "init", "report", "parse", "check", "resume", "fix", "verify", "record", "experiment"):
             raw = sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():
                 raise Failure("independent_report_required")

@@ -144,6 +144,39 @@ python -I -B $script run 0123456789abcdef --timeout 1800 --quiet-progress --tool
 
 Для одноэтапного запуска без Markdown-плана передавайте его ID непосредственно в `status`, `resume` и `run`. Для многоэтапного запуска подходит как ID, так и выданный `init` путь плана.
 
+## Локальная проверка этапа OpenRouter
+
+Если изоляция закрыла доступ к виртуальному окружению или инструментам, используйте `verify ID` для записи проверок, выполненных на хосте. Команда доступна для этапа в `blocked` или `review`. Для `interrupted` сначала откройте сохранённый снимок через `review ID`.
+
+1. Выполните `status ID` и `diff ID`, сверьте изменения и требования этапа. Сохраните `changes.digest` до начала тестов.
+2. Запустите обязательные команды на сохранённой копии `work` с зависимостями хоста. Проверьте, что они используют исходники копии. Запишите команды, коды выхода и краткие результаты.
+3. Передайте результат в `verify ID` через stdin. `verify` регистрирует уже выполненные проверки. Поле `command` хранится как текст.
+4. При статусе `review` завершите приёмку через `accept ID`. Он ещё раз проверяет базу и рабочий снимок перед переносом файлов.
+
+```powershell
+$script = '.agents/skills/orchestrator/scripts/orchestrator.py'
+$id = '0123456789abcdef'
+$snapshot = python -I -B $script status $id | ConvertFrom-Json
+# Выполните проверки в work и заполните отчёт фактическими результатами.
+@{
+    digest = $snapshot.changes.digest
+    reason = 'The worker sandbox could not access the host virtual environment.'
+    report = @{
+        status = 'done'
+        done = @(1, 2)
+        summary = 'Reviewed T1 and T2 on the saved snapshot. No build required.'
+        build = 'skipped'
+        tests = 'passed'
+    }
+    checks = @(
+        @{ kind = 'tests'; command = 'python -m pytest -q -p no:cacheprovider'; exit_code = 0; summary = '193 passed' }
+        @{ kind = 'other'; command = 'ruff check src'; exit_code = 0; summary = 'All checks passed' }
+    )
+} | ConvertTo-Json -Depth 6 | python -I -B $script verify $id
+```
+
+Для каждого `passed` в `build` и `tests` нужна успешная команда соответствующего `kind`. Для Ruff, mypy и других дополнительных проверок используйте `other`. Включите все обязательные команды из карточки этапа. Указывайте `skipped` только для неприменимых проверок и объясняйте это в отчёте. Ненулевой код выхода или несовпадение снимка блокируют сохранение нового отчёта. В `report.local_verification` сохраняются причина, отпечаток снимка и записи проверок. После приёмки этот отчёт и исходный `executor_report`, если он есть, доступны в истории этапа в `state.json`. Повторный запуск модели и расходование лимита исправлений для этого шага не требуются.
+
 ## Заблокированный этап OpenRouter
 
 При `blocked` прочитайте `status ID` и `diff ID`. В `report.issues` перечислены причины. Например, для этапа из двух пунктов с `done:[1]` появятся `incomplete_done`, `expected_done:[1,2]` и `missing_done:[2]`. Ошибка тестов отмечается отдельно как `failed_tests`. Если нужны правки, передайте `fix ID` с замечаниями.

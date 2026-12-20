@@ -769,6 +769,60 @@ class Runtime(unittest.TestCase):
         self.assertEqual(history[0]["report"]["summary"], REVIEW["summary"])
         self.assertEqual(self.call("status")["stage"], 1)
 
+    def test_verify_records_host_checks_and_accepts_without_worker(self):
+        original = dict(REVIEW, status="blocked", tests="skipped", summary="Host venv inaccessible")
+        run = self.blocked_stage(original)
+        before = self.call("status")
+        payload = dict(digest=before["changes"]["digest"], reason="Venv inaccessible in worker isolation",
+                       report=REVIEW, checks=[
+                           dict(kind="tests", command="python -m pytest -q", exit_code=0, summary="193 passed"),
+                           dict(kind="other", command="ruff check src", exit_code=0, summary="All checks passed"),
+                       ])
+        del os.environ[p.KEY]
+        with patch.object(p, "run") as worker:
+            for bad, error in [
+                (dict(payload, digest="stale"), "review_changed"),
+                (dict(payload, checks=payload["checks"][1:]), "missing_local_check"),
+                (dict(payload, checks=[dict(payload["checks"][0], exit_code=1)]), "local_check_failed"),
+                (dict(payload, report=dict(REVIEW, done=[1])), "independent_checks_required"),
+            ]:
+                with self.assertRaisesRegex(p.Failure, error):
+                    self.call("verify", bad)
+            self.assertEqual(self.call("status"), before)
+            review = self.call("verify", payload)
+            evidence = review["report"]["local_verification"]
+            self.assertEqual(evidence, {key: payload[key] for key in ("digest", "reason", "checks")})
+            saved = self.call("status")
+            self.assertEqual(saved["report"], review["report"])
+            self.assertEqual(saved["corrections"], before["corrections"])
+            target = run / "1/work/src/main.c"
+            target.write_bytes(b"changed after verification")
+            with self.assertRaisesRegex(p.Failure, "review_changed"):
+                self.call("accept")
+            target.write_bytes(b"edited\n")
+            self.assertEqual(self.call("accept")["status"], "ready")
+            worker.assert_not_called()
+        history = json.loads((run / "state.json").read_bytes())["history"]
+        self.assertEqual(history[0]["executor_report"], original)
+        self.assertEqual(history[0]["report"]["local_verification"], evidence)
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+
+    def test_verify_enriches_existing_openrouter_review(self):
+        self.start()
+        original = dict(REPORT, build="skipped", tests="skipped")
+        def finish(*args):
+            self.fake(*args)
+            return 0, events(original, []), b""
+        with patch.object(p, "process", side_effect=finish):
+            initial = self.call("run")
+        self.assertEqual(initial["status"], "review")
+        result = self.call("verify", dict(
+            digest=initial["changes"]["digest"], reason="Host-only tests",
+            report=dict(original, tests="passed"), checks=[
+                dict(kind="tests", command="pytest", exit_code=0, summary="1 passed")]))
+        self.assertEqual(result["executor_report"], original)
+        self.assertEqual(self.call("accept")["status"], "complete")
+
     def test_partial_report_does_not_overwrite_checklist_or_hide_failed_tests(self):
         self.start(stages=[dict(tasks=["code", "test"], scope=["src/"])])
         report = dict(REPORT, tests="failed", build="skipped")
