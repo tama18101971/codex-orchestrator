@@ -253,6 +253,64 @@ class Runtime(unittest.TestCase):
         self.assertEqual(stats["timed_commands"], 1)
         self.assertNotIn(SECRET, str(stats))
 
+    def test_structured_fix_and_inherited_summary(self):
+        self.start()
+        def first(args, prompt, work, *rest):
+            (work / o.NOTES).write_text("prior", encoding="utf-8")
+            return self.fake(args, prompt, work, *rest)
+        with patch.object(p, "process", side_effect=first):
+            self.call("run")
+        issue = dict(id="G.target", command="pytest -q", exit_code=1, path="src/main.c",
+                     line=7, summary="Missing import")
+        with self.assertRaisesRegex(p.Failure, "invalid_findings"):
+            self.call("fix", dict(feedback="fix", findings=[dict(issue, line=False)]))
+        self.call("fix", dict(feedback="fix", findings=[issue, dict(summary="Format")]))
+        self.assertEqual(self.call("status")["fix_done"], [])
+        def correction(args, prompt, work, *rest):
+            path = work / o.PROGRESS
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("[x] T1.", text)
+            self.assertIn("[ ] F1.", text)
+            self.assertIn("[ ] F2.", text)
+            self.assertIn('"line": 7', prompt)
+            path.write_text(text.replace("[ ] F1", "[x] F1"), encoding="utf-8")
+            raise p.Failure("timeout")
+        with patch.object(p, "process", side_effect=correction), self.assertRaisesRegex(p.Failure, "timeout"):
+            self.call("run")
+        status = self.call("status")
+        self.assertEqual(status["fix_done"], [1])
+        self.assertEqual(status["interim_report"]["summary_attempt"], 1)
+        self.assertEqual(status["interim_report"]["attempt"], 2)
+        self.assertEqual(status["interim_report"]["fix_total"], 2)
+        self.call("fix", dict(feedback="remaining"))
+        self.assertEqual(self.call("status")["fix_done"], [])
+
+    def test_failure_counts_and_powershell_argv(self):
+        command = "pwsh -NoProfile -Command 'python' '-m' 'pytest' '-q'"
+        self.assertEqual(p.verification_commands(command), ([("test", "pytest")], None))
+        for suffix in (" ';' 'echo'", " '$unknown'", " 'broken"):
+            self.assertEqual(p.verification_commands(command + suffix)[1], "ambiguous_shell_arguments")
+        stream = events(REPORT, [dict(command=command, exit_code=5),
+                                 dict(command="unknown", exit_code=1, aggregated_output="ModuleNotFoundError " + SECRET),
+                                 dict(command="unknown", exit_code=1, aggregated_output="ImportError"),
+                                 dict(command=command, exit_code=0)])
+        row = {}
+        p.interpret(0, stream, b"", row)
+        self.assertEqual(row["command_failures"], dict(no_tests_collected=1, missing_dependency=2))
+        self.assertEqual(p.interrupted_checks(stream)["command_failures"], row["command_failures"])
+        self.assertNotIn(SECRET, str(row))
+
+    def test_pytest_plugin_autoload(self):
+        from types import SimpleNamespace
+        with patch("importlib.metadata.entry_points", return_value=[SimpleNamespace(value="pytestqt.plugin")]):
+            os.environ.pop("PYTEST_ADDOPTS", None)
+            os.environ.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+            self.assertEqual(self.call("pytest-plugins")["plugin_args"], [])
+            os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            self.assertEqual(self.call("pytest-plugins")["plugin_args"], ["-p", "pytestqt.plugin"])
+            os.environ["PYTEST_ADDOPTS"] = "-p pytestqt.plugin"
+            self.assertEqual(self.call("pytest-plugins")["plugin_args"], [])
+
     def test_interim_checkpoint_and_recovery(self):
         self.start()
 

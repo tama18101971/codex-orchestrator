@@ -453,7 +453,14 @@ def verification_commands(command):
                 script = script[1:-1].replace('`"', '"')
             elif script.startswith(("'", '"')):
                 try:
-                    script, = shlex.split(script)
+                    parts = shlex.split(script)
+                    if len(parts) == 1:
+                        script = parts[0]
+                    elif powershell and parts and all(re.fullmatch(r"[\w./:\\=+-]+", arg) for arg in parts):
+                        # -Command joins separate literal argv tokens. Reject operators and expansion.
+                        script = " ".join(parts)
+                    else:
+                        return [], "ambiguous_shell_arguments"
                 except ValueError:
                     return [], "ambiguous_shell_arguments"
 
@@ -523,6 +530,28 @@ def verification_commands(command):
     return checks, None
 
 
+def failure_kind(output, exit_code, checks):
+    if exit_code is None:
+        return "missing_exit_code"
+    for pattern, kind in [
+        (r"plugin already registered|already registered under a different name", "duplicate_plugin"),
+        (r"ModuleNotFoundError|ImportError|No module named", "missing_dependency"),
+        (r"PermissionError|access (?:is )?denied|отказано в доступе", "access_denied"),
+        (r"CommandNotFoundException|command not found|not recognized as", "command_not_found"),
+        (r"ParserError|SyntaxError|Unexpected token", "syntax_error"),
+        (r"timed out|timeout", "timeout"),
+        (r"FileNotFoundError|cannot find path|no such file", "missing_path"),
+    ]:
+        if re.search(pattern, output, re.I):
+            return kind
+    if len(checks) == 1:
+        kind, tool = checks[0]
+        if tool == "pytest" and exit_code == 5:
+            return "no_tests_collected"
+        return kind + "_failed"
+    return "nonzero_exit"
+
+
 def evidence(item, stats, latest):
     if item.get("type") != "command_execution":
         return
@@ -544,6 +573,10 @@ def evidence(item, stats, latest):
         elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
             platform_error = "windows_msys_access_denied"
     checks, reason = verification_commands(command)
+    if not successful:
+        category = platform_error or failure_kind(output, exit_code, checks)
+        counts = stats.setdefault("command_failures", {})
+        counts[category] = counts.get(category, 0) + 1
     if platform_error == "windows_msys_access_denied":
         stats["tool_error"] = platform_error
         # A patch failure is an editing problem, not a required test.
@@ -591,6 +624,7 @@ def interrupted_checks(stdout):
 def interpret(code, stdout, stderr, stats):
     # Raw output may contain source, command output and credentials. Never forward diagnostics.
     stats.pop("command_diagnostics", None)
+    stats["command_failures"] = {}
     stats.update(exit_code=code, commands=0, successful_commands=0, check_results=[],
                  build_evidence=False, test_evidence=False)
     latest = {}
