@@ -31,6 +31,61 @@ def events(report, commands=None):
         dict(type="turn.completed", usage=dict(input_tokens=42, output_tokens=7, cached_input_tokens=0))])
 
 
+class SandboxProbe(unittest.TestCase):
+    def test_platform_probe_and_worker_permissions(self):
+        def echo(args, *, cwd, env, **kwargs):
+            self.assertNotIn(p.KEY, env)
+            self.assertNotIn(SECRET, str(args))
+            self.assertNotIn("exec", args)
+            self.assertEqual(args[2:5], ["sandbox", "-P", "worker"])
+            self.assertIn('windows.sandbox="mxc"', args)
+            self.assertIn("permissions.worker.network.enabled=false", args)
+            self.assertIn('permissions.worker.filesystem={":minimal"="read",":workspace_roots"="read"',
+                          next(a for a in args if a.startswith("permissions.worker.filesystem=")))
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(kwargs["timeout"], p.PROBE_TIMEOUT)
+            return subprocess.CompletedProcess(args, 0, args[-1].encode() + b"\r\n", b"")
+
+        with patch.dict(os.environ, {p.KEY: SECRET}), patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")), \
+                patch.object(p.subprocess, "run", side_effect=echo) as command:
+            result = p.probe_mxc(readonly=True, timeout=3600)
+            if os.name == "nt":
+                command.assert_called_once()
+                self.assertEqual(result["status"], "passed")
+            else:
+                command.assert_not_called()
+                self.assertEqual(result["status"], "not_applicable")
+
+    @unittest.skipUnless(os.name == "nt", "Windows executable search")
+    def test_rejects_project_local_cli(self):
+        with patch.object(p.shutil, "which", return_value=str(Path.cwd() / "codex.exe")), \
+                self.assertRaisesRegex(p.Failure, "codex_binary_required"):
+            p.probe_mxc()
+
+    def test_errors_are_classified_and_sanitized(self):
+        cases = [
+            (b"CreateProcessSecurityEnvironment failed HRESULT = 0x800706D9", "mxc_0x800706d9"),
+            (b"windows sandbox failed: open sandbox provisioning service", "mxc_service_unavailable"),
+            (b"MXC launcher: backend_error", "mxc_environment_failed"),
+            (b"", "mxc_probe_failed"),
+            (subprocess.TimeoutExpired("probe", 1), "mxc_probe_timeout"),
+            (OSError(SECRET), "mxc_launch_failed"),
+        ]
+        with patch.dict(os.environ, {"SYSTEMROOT": "C:/Windows"}):
+            for failure, reason in cases:
+                with self.subTest(reason=reason), patch.object(p.subprocess, "run") as command:
+                    if isinstance(failure, bytes):
+                        command.return_value = subprocess.CompletedProcess(
+                            [], int(bool(failure)), b"wrong", failure + b"\n" + SECRET.encode())
+                    else:
+                        command.side_effect = failure
+                    with self.assertRaisesRegex(p.Failure, "sandbox") as error:
+                        p.run_probe("codex", Path.cwd(), Path.cwd(), [], 1)
+                    self.assertEqual(error.exception.detail["reason"], reason)
+                    self.assertNotIn(SECRET, str(error.exception))
+                    command.assert_called_once()
+
+
 class Runtime(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -43,8 +98,9 @@ class Runtime(unittest.TestCase):
         self.enterContext(patch.object(os, "environ", dict(os.environ) | {
             p.KEY: SECRET, "CODEX_HOME": "wrong", "TOKEN": SECRET}))
         self.enterContext(patch.object(p, "catalog", return_value=INFO))
-        self.enterContext(patch.object(p.shutil, "which", return_value="codex"))
+        self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.usage = self.enterContext(patch.object(p, "key_usage", return_value=None))
+        self.probe = self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
         self.sleep = self.enterContext(patch.object(p.time, "sleep"))
         self.name = ""
 
@@ -68,6 +124,62 @@ class Runtime(unittest.TestCase):
         self.assertFalse((work / ".codex").exists())
         (work / "src/main.c").write_bytes(b"second\n" if "part2" in prompt else b"edited\n")
         return 0, events(REPORT), SECRET.encode()
+
+    def test_mxc_gate_precedes_network_and_attempt(self):
+        self.start(stages=[dict(tasks=["task"], scope=["src/"])] * 2)
+        before = self.call("status")
+        plan = (self.root / self.name).read_bytes()
+        detail = dict(source="mxc_probe", reason="mxc_0x800706d9", partial=False)
+        self.probe.side_effect = p.Failure("sandbox", detail)
+        with patch.object(p, "process") as worker, self.assertRaisesRegex(p.Failure, "sandbox"):
+            self.call("run")
+        worker.assert_not_called()
+        self.usage.assert_not_called()
+        p.catalog.assert_not_called()
+        self.probe.assert_called_once_with(False, (), p.DEFAULT_TIMEOUT)
+        self.assertEqual(self.call("status"), before)
+        self.assertEqual((self.root / self.name).read_bytes(), plan)
+        row = json.loads((self.root / ws.STATE / "stats/usage.jsonl").read_bytes())
+        self.assertEqual((row["sandbox_probe"], row["launches"], row["detail"]), ("failed", 0, detail))
+        self.probe.side_effect = None
+        with patch.object(p, "process", side_effect=self.fake):
+            self.assertEqual(self.call("run")["metrics"]["sandbox_probe"], "passed")
+        self.assertEqual(self.call("status")["attempt"], 1)
+
+    def test_probe_id_without_key_uses_stage_profile(self):
+        self.start(readonly=True, scope=[])
+        del os.environ[p.KEY]
+        before = self.call("status")
+        tools = [self.root / "src"]
+        o.handle(self.root, "probe", self.name, timeout=7, tools=tools)
+        self.probe.assert_called_once_with(True, tools, 7)
+        self.assertEqual(self.call("status"), before)
+        self.usage.assert_not_called()
+        p.catalog.assert_not_called()
+
+    def test_mxc_failure_after_probe_is_not_retried(self):
+        self.start()
+        message = b"CreateProcessSecurityEnvironment failed (HRESULT = 0x800706D9) " + SECRET.encode()
+        with patch.object(p, "process", return_value=(1, b"", message)) as proc, \
+                self.assertRaisesRegex(p.Failure, "sandbox"):
+            self.call("run")
+        proc.assert_called_once()
+        before = self.call("status")
+        self.assertEqual(before["interruption_detail"]["reason"], "mxc_0x800706d9")
+        self.assertNotIn(SECRET, str(before))
+        self.probe.side_effect = p.Failure("sandbox", {"source": "mxc_probe"})
+        with self.assertRaisesRegex(p.Failure, "sandbox"):
+            self.call("run")
+        self.assertEqual(self.call("status"), before)
+
+    def test_command_mxc_diagnostic(self):
+        row = {}
+        p.interpret(0, events(REPORT, [dict(command="pytest", exit_code=1,
+                    aggregated_output="MXC launcher: HRESULT = 0x800706D9 " + SECRET)]), b"", row)
+        self.assertEqual(row["tool_error"], "mxc_0x800706d9")
+        self.assertEqual(row["check_results"][0]["reason"], "mxc_0x800706d9")
+        self.assertFalse(row["test_evidence"])
+        self.assertNotIn(SECRET, str(row))
 
     def test_interim_checkpoint_and_recovery(self):
         self.start()
@@ -168,6 +280,7 @@ class Runtime(unittest.TestCase):
     def test_native_legacy_roundtrip(self):
         self.start("$orchestrator SOL -- x=y\n  task", resolved_model="native-id")
         assignment = self.call("run")
+        self.probe.assert_not_called()
         self.assertIn("x=y\n      task", assignment["message"])
         self.assertEqual((assignment["model"], assignment["effort"]), ("native-id", "high"))
         self.call("report", {"report": REPORT})

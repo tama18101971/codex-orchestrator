@@ -131,6 +131,8 @@ class Loopback(unittest.TestCase):
                         (root / "src/main.cpp").write_text(
                             "#include <Arduino.h>\nvoid setup(){}\nvoid loop(){delay(10);}\n")
                     result = o.handle(root, "run", run, timeout=90, tools=tools)
+                    self.assertEqual(result["metrics"]["sandbox_probe"],
+                                     "passed" if os.name == "nt" else "not_applicable")
                     self.assertFalse((root / "demo.c").exists())
                     self.assertEqual(len(server.requests), 2)
                     if pinned:

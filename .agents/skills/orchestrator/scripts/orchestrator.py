@@ -21,7 +21,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.6.0"
+SKILL_VERSION = "0.6.1"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -629,13 +629,26 @@ def execute(root, run, state, action, data, timeout, tools):
     elif action == "run":
         if phase not in ("ready", "interrupted"):
             raise Failure("invalid_phase", phase)
+        if not native:
+            if not os.environ.get(KEY, "").strip():
+                raise Failure("missing_key")
+            # Keep the stage and any previous recovery snapshot intact on a local startup failure.
+            row = stats_row(state)
+            started = time.monotonic()
+            try:
+                probe = provider.probe_mxc(state["readonly"], tools, timeout)
+            except Failure as exc:
+                row.update(result=exc.code, detail=exc.detail, sandbox_probe="failed",
+                           seconds=round(time.monotonic() - started, 3))
+                record(root, row)
+                raise
+            row["sandbox_probe"] = probe["status"]
         state.update(attempt=state["attempt"] + 1, start=time.time())
         state.pop("executor_report", None)
         if native:
             state["status"] = "delegated"
             persist(root, run, state)
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
-        row = stats_row(state)
         state["status"] = "interrupted"
         state["preflight"] = preflight(stage, tools)
         row["preflight"] = state["preflight"]
@@ -709,6 +722,8 @@ def execute(root, run, state, action, data, timeout, tools):
 
 
 def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=()):
+    if action == "probe" and not name:
+        return provider.probe_mxc(tools=tools, timeout=timeout)
     if action == "parse":
         return parse(data["command"])
     if action == "usage":
@@ -745,6 +760,10 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             path = ws.child(root, plan_name(state))
             if path.read_bytes() != markdown(state):
                 raise Failure("plan_changed")
+        if action == "probe":
+            if state["provider"] != "openrouter":
+                raise Failure("external_only")
+            return provider.probe_mxc(state["readonly"], tools, timeout)
         if action in ("status", "resume"):
             if action == "resume":
                 state = resume(root, run, state, data)
@@ -768,7 +787,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["init", "parse", "usage", "check", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,

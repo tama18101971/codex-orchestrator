@@ -24,6 +24,7 @@ from urllib.request import urlopen
 API = "https://openrouter.ai/api/v1"
 KEY = "OPENROUTER_API_KEY"
 DEFAULT_TIMEOUT = 3600
+PROBE_TIMEOUT = 20
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 RETRY = {"network", "rate_limit", "overloaded"}
 NETWORK_ERRORS = {
@@ -47,7 +48,19 @@ def network_reason(message):
     return next((reason for reason, pattern in NETWORK_ERRORS.items() if re.search(pattern, message, re.I)), None)
 
 
+def mxc_reason(message):
+    if re.search(r"\b0x800706d9\b", message, re.I):
+        return "mxc_0x800706d9"
+    if re.search(r"open sandbox provisioning service|CodexSandboxService", message, re.I):
+        return "mxc_service_unavailable"
+    if re.search(r"CreateProcessSecurityEnvironment|MXC launcher", message, re.I):
+        return "mxc_environment_failed"
+    return None
+
+
 def classify(message):
+    if mxc_reason(message):
+        return "sandbox"
     for pattern, code in [
         (r"\b401\b|invalid.api.key|unauthorized", "invalid_key"),
         (r"\b402\b|insufficient.credit|quota.exceeded|credit.limit", "quota"),
@@ -144,14 +157,15 @@ def catalog(model, effort, timeout=15, endpoint=None):
     return info
 
 
-def isolated_env(directory):
+def isolated_env(directory, *, with_key=True):
     keep = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC",
             "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
             "LANG", "LC_ALL", "TERM"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keep}
     env.update(CODEX_HOME=str(directory), USERPROFILE=str(directory), HOME=str(directory),
-               TMP=str(directory), TEMP=str(directory), TMPDIR=str(directory),
-               OPENROUTER_API_KEY=os.environ[KEY])
+               TMP=str(directory), TEMP=str(directory), TMPDIR=str(directory))
+    if with_key:
+        env[KEY] = os.environ[KEY]
     return env
 
 
@@ -195,10 +209,78 @@ def patch_tool(directory, binary):
         encoding="utf-8")
 
 
-def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helper=None):
+def codex_binary():
     binary = shutil.which("codex")
     if not binary or Path(binary).suffix.lower() in (".cmd", ".bat"):
         raise Failure("codex_binary_required")
+    # Windows executable search may include the current project before PATH.
+    if os.name == "nt" and (Path(binary).suffix.lower() != ".exe" or not Path(binary).is_absolute()
+                            or Path(binary).resolve().is_relative_to(Path.cwd().resolve())):
+        raise Failure("codex_binary_required")
+    return binary
+
+
+def worker_config(work, readonly, tools, helper, binary):
+    fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
+    if helper is not None:
+        patch_tool(helper, binary)
+        tools = (helper, *tools)
+    settings = {
+        "default_permissions": "worker", "permissions.worker.network.enabled": False,
+        "shell_environment_policy.inherit": "core",
+        "shell_environment_policy.filters.OPENROUTER_API_KEY": "exclude",
+    }
+    if os.name == "nt":
+        settings["windows.sandbox"] = "mxc"
+    settings.update(tool_settings(work, tools, fs, readonly))
+    args = []
+    for key, value in settings.items():
+        args.extend(["-c", key + "=" + json.dumps(value, ensure_ascii=False)])
+    table = ",".join(json.dumps(k, ensure_ascii=False) + "=" + json.dumps(v) for k, v in fs.items())
+    return args + ["-c", "permissions.worker.filesystem={" + table + "}"]
+
+
+def probe_mxc(readonly=False, tools=(), timeout=PROBE_TIMEOUT):
+    """Run a local marker command in an empty worker workspace. Never start exec or use a key."""
+    if os.name != "nt":
+        return {"status": "not_applicable"}
+    binary = codex_binary()
+    with tempfile.TemporaryDirectory(prefix="mxc-probe-") as directory:
+        root = Path(directory).resolve()
+        work, home = root / "work", root / "home"
+        work.mkdir()
+        home.mkdir()
+        helper = None
+        if not readonly:
+            helper = root / "tools"
+            helper.mkdir()
+        config = worker_config(work, readonly, tools, helper, binary)
+        return run_probe(binary, work, home, config, min(timeout, PROBE_TIMEOUT))
+
+
+def run_probe(binary, work, home, config, timeout):
+    marker = "mxc-" + secrets.token_hex(16)
+    shell = os.path.join(os.environ["SYSTEMROOT"], "System32", "cmd.exe")
+    args = [binary, "--no-daemon", "sandbox", "-P", "worker", "-C", str(work),
+            *config, "--", shell, "/d", "/c", "echo", marker]
+    detail = dict(source="mxc_probe", partial=False)
+    try:
+        result = subprocess.run(args, cwd=work, env=isolated_env(home, with_key=False),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        detail["reason"] = "mxc_probe_timeout"
+    except OSError:
+        detail["reason"] = "mxc_launch_failed"
+    else:
+        if result.returncode == 0 and result.stdout.strip() == marker.encode():
+            return dict(status="passed", sandbox="mxc")
+        message = (result.stderr + b"\n" + result.stdout).decode("utf-8", "replace")
+        detail.update(exit_code=result.returncode, reason=mxc_reason(message) or "mxc_probe_failed")
+    raise Failure("sandbox", detail)
+
+
+def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helper=None):
+    binary = codex_binary()
     args = [binary, "--no-daemon", "-a", "never", "exec", "--strict-config",
             "--ignore-user-config", "--no-subagents", "--ephemeral", "--skip-git-repo-check",
             "--json", "-m", info["model"], "-C", str(work)]
@@ -207,9 +289,6 @@ def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helpe
         args.extend(["--disable", feature])
     settings = {
         "approval_policy": "never", "web_search": "disabled", "skills.bundled.enabled": False,
-        "default_permissions": "worker", "permissions.worker.network.enabled": False,
-        "shell_environment_policy.inherit": "core",
-        "shell_environment_policy.filters.OPENROUTER_API_KEY": "exclude",
         "model_provider": "openrouter", "model_providers.openrouter.name": "OpenRouter",
         "model_providers.openrouter.base_url": base_url or API, "model_providers.openrouter.env_key": KEY,
         "model_providers.openrouter.wire_api": "responses",
@@ -217,22 +296,13 @@ def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helpe
         "model_providers.openrouter.request_max_retries": 0,
         "model_providers.openrouter.stream_max_retries": 0,
     }
-    if os.name == "nt":
-        settings["windows.sandbox"] = "mxc"
     if effort is not None:
         settings["model_reasoning_effort"] = effort
     if info.get("context"):
         settings["model_context_window"] = int(info["context"])
-    fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
-    if helper is not None:
-        patch_tool(helper, binary)
-        tools = (helper, *tools)
-    settings.update(tool_settings(work, tools, fs, readonly))
     for key, value in settings.items():
         args.extend(["-c", key + "=" + json.dumps(value, ensure_ascii=False)])
-    table = ",".join(json.dumps(k, ensure_ascii=False) + "=" + json.dumps(v) for k, v in fs.items())
-    args.extend(["-c", "permissions.worker.filesystem={" + table + "}", "-"])
-    return args
+    return args + worker_config(work, readonly, tools, helper, binary) + ["-"]
 
 
 def collect_events(stream, lines, durations):
@@ -455,8 +525,10 @@ def evidence(item, stats, latest):
     output = item.get("aggregated_output") or ""
     platform_error = None
     if not successful:
-        if re.search(r"DLL relocation|перемещение системной DLL|system cannot execute the specified program",
-                     output, re.I):
+        if reason := mxc_reason(output):
+            platform_error = stats["tool_error"] = reason
+        elif re.search(r"DLL relocation|перемещение системной DLL|system cannot execute the specified program",
+                       output, re.I):
             platform_error = stats["tool_error"] = "windows_executable_incompatible"
         elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
             platform_error = "windows_msys_access_denied"
@@ -562,9 +634,10 @@ def interpret(code, stdout, stderr, stats):
             found = re.search(r"(?:\bHTTP(?:/\d(?:\.\d)?)?|\bstatus(?: code)?|^)\s*[:=]?\s*([45]\d\d)\b",
                               message, re.I | re.M)
             http = int(found[1]) if found else None
-        category = classify(str(http)) if http and http >= 400 else classify(message)
+        mxc = mxc_reason(message)
+        category = classify(str(http)) if not mxc and http and http >= 400 else classify(message)
         # Allow-list summaries only. Neither paths, free text nor response bodies are safe.
-        reason = network_reason(message) or next((label for pattern, label in [
+        reason = mxc or network_reason(message) or next((label for pattern, label in [
             (r"context length|context window", "context_limit"),
             (r"invalid json|failed to parse", "invalid_response"),
             (r"permission denied|access is denied", "access_denied"),
