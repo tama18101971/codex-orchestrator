@@ -22,7 +22,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.10.0"
+SKILL_VERSION = "0.10.1"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -380,11 +380,19 @@ def validate_report(state, report):
             any(report.get(k) not in ("passed", "failed", "skipped", "unverified") for k in ("build", "tests"))):
         raise Failure("invalid_report")
     done = report.get("done")
-    if not isinstance(done, list) or any(type(i) is not int for i in done):
-        raise Failure("invalid_report")
     count = len(state["stages"][state["stage"]]["tasks"])
-    if done != list(range(1, len(done)+1)) or len(done) > count:
-        raise Failure("invalid_progress")
+    if not isinstance(done, list):
+        raise Failure("invalid_progress", dict(reason="expected_list", task_count=count,
+                                               saved_done=state["done"]))
+    for expected, value in enumerate(done, 1):
+        if type(value) is not int or expected > count or value != expected:
+            reason = ("expected_integer" if type(value) is not int else
+                      "out_of_range" if not 1 <= value <= count or expected > count else "out_of_sequence")
+            # Keep a bounded numeric sample. Never persist arbitrary output from the model.
+            received = [n if type(n) is int and -1000000 <= n <= 1000000 else None for n in done[:32]]
+            raise Failure("invalid_progress", dict(reason=reason, task_count=count, position=expected,
+                          expected=expected if expected <= count else None, received_done=received,
+                          received_count=len(done), saved_done=state["done"]))
     issues = []
     if report["status"] == "blocked":
         issues.append("executor_blocked")
@@ -458,33 +466,47 @@ def check_command(state, key, command):
         raise Failure("host_command_mismatch", key)
 
 
+TEST_COUNTS = ("passed", "failed", "errors", "skipped", "deselected")
+PART_COUNTS = ("passed", "failed", "skipped", "deselected")
+
+
+def valid_count(value):
+    return type(value) is int and value >= 0
+
+
 def suite_result(data):
     """Reconcile a declared collection against disjoint process results."""
-    fields = ("passed", "failed", "skipped", "deselected")
-    if not any(k in data for k in ("parts", "collected", *fields[1:])):
-        return {}
+    counts = {key: data[key] for key in TEST_COUNTS if key in data and not (key == "passed" and data[key] is None)}
+    if any(not valid_count(value) for value in counts.values()):
+        raise Failure("invalid_collection", "invalid_counts")
+    if data["exit_code"] == 0 and (counts.get("failed") or counts.get("errors")):
+        raise Failure("local_check_failed")
+    if "collected" not in data and "parts" not in data:
+        return counts
     collected = data.get("collected")
-    if type(collected) is not int or collected < 0:
-        raise Failure("invalid_collection")
+    if not valid_count(collected):
+        raise Failure("invalid_collection", "collected_required")
     parts = data.get("parts", [data])
     if not isinstance(parts, list) or not parts:
-        raise Failure("invalid_collection")
-    totals = dict.fromkeys(fields, 0)
+        raise Failure("invalid_collection", "parts_required")
+    totals = dict.fromkeys(PART_COUNTS, 0)
     seen = set()
     records = []
-    for part in parts:
+    for index, part in enumerate(parts, 1):
         if (not isinstance(part, dict) or type(part.get("exit_code")) is not int
                 or not isinstance(part.get("command"), str) or not part["command"].strip()
-                or part["command"] in seen or any(type(part.get(k)) is not int or part[k] < 0 for k in fields)):
-            raise Failure("invalid_collection")
+                or part["command"] in seen or any(not valid_count(part.get(k)) for k in PART_COUNTS)
+                or not valid_count(part.get("errors", 0))):
+            raise Failure("invalid_collection", dict(reason="invalid_part", part=index))
         seen.add(part["command"])
-        if data["exit_code"] == 0 and (part["exit_code"] != 0 or part["failed"]):
+        if data["exit_code"] == 0 and (part["exit_code"] != 0 or part["failed"] or part.get("errors")):
             raise Failure("local_check_failed")
-        for field in fields:
-            totals[field] += part[field]
-        records.append({k: part[k] for k in ("command", "exit_code", *fields)})
+        for field in TEST_COUNTS:
+            if field in part:
+                totals[field] = totals.get(field, 0) + part[field]
+        records.append({k: part[k] for k in ("command", "exit_code", *TEST_COUNTS) if k in part})
     if (sum(totals.values()) > collected or (data["exit_code"] == 0 and sum(totals.values()) != collected)
-            or any(k in data and (type(data[k]) is not int or data[k] != totals[k]) for k in fields)):
+            or any(value != totals.get(key, 0) for key, value in counts.items())):
         raise Failure("collection_mismatch")
     if "parts" in data:
         totals["parts"] = records
@@ -512,8 +534,8 @@ def host_progress(state):
                             passed=last.get("passed"), warnings=warnings, warning_delta=delta,
                             warning_categories=last.get("warning_categories", {}),
                             requires_attention=bool(not passed or flaky or crashed or warnings))
-        if "collected" in last:
-            results[key].update(suite_result(last))
+        results[key].update({k: last[k] for k in (*TEST_COUNTS, "collected", "parts", "collection_error")
+                             if k in last})
     completed = [key for key, result in results.items() if result["status"] == "passed"
                  and (not current or current["id"] != key)]
     if state["status"] == "review" and "local_verification" in state["report"]:
@@ -561,14 +583,32 @@ def host_check(state, data):
         if warnings is None and counts:
             warnings = sum(counts.values())
         crash = crash or (code & 0xffffffff) in (0xc0000005, 0xc0000409, 0xc0000374)
-        suite = suite_result(dict(data, command=current["command"]))
+        finish = dict(exit_code=code, summary=summary, native_crash=crash, passed=passed, warnings=warnings,
+                      warning_categories=counts, finished_at=provider.utc_now())
+        pending_finish = current.get("unvalidated_finish")
+        if pending_finish and code != pending_finish["exit_code"]:
+            raise Failure("host_result_mismatch", key)
+        try:
+            if pending_finish and pending_finish["collection_declared"] and "collected" not in data:
+                raise Failure("invalid_collection", "collected_required")
+            suite = suite_result(dict(data, command=current["command"]))
+        except Failure as exc:
+            if exc.code not in ("invalid_collection", "collection_mismatch"):
+                raise
+            reported = {k: data[k] for k in (*TEST_COUNTS, "collected") if valid_count(data.get(k))}
+            finish.update(collection_error=dict(code=exc.code, detail=exc.detail), reported_counts=reported)
+            if code == 0:
+                # Keep the original start active so metadata can be fixed without another test run.
+                finish["collection_declared"] = bool(
+                    (pending_finish and pending_finish["collection_declared"]) or "collected" in data or "parts" in data)
+                current["unvalidated_finish"] = finish
+                return exc
+            suite = {}  # Preserve the nonzero exit even when collection metadata is unusable.
         planned = current.get("part_commands", [])
         actual = [part["command"] for part in suite.get("parts", [])]
         if actual != (planned if code == 0 else planned[:len(actual)]):
             raise Failure("host_command_mismatch", key)
-        log["runs"].setdefault(key, []).append(dict(log.pop("current"), exit_code=code, summary=summary,
-            native_crash=crash, passed=passed, warnings=warnings, warning_categories=counts,
-            finished_at=provider.utc_now()) | suite)
+        log["runs"].setdefault(key, []).append(log.pop("current") | finish | suite)
     else:
         raise Failure("invalid_host_event")
     return host_progress(state)
@@ -602,7 +642,8 @@ def local_verification(state, data, changes):
         if check["kind"] != "other" and report[check["kind"]] != "passed":
             raise Failure("invalid_local_checks")
         result = {k: check[k] for k in ("kind", "command", "exit_code", "summary")}
-        result.update(suite_result(check))
+        suite = suite_result(check)
+        result.update(suite)
         if "id" in check:
             key = check["id"]
             if not isinstance(key, str) or requirements(state).get(key) != check["kind"]:
@@ -612,10 +653,11 @@ def local_verification(state, data, changes):
                 raise Failure("duplicate_check_id", key)
             if key in log.get("runs", {}):
                 last = log["runs"][key][-1]
+                recorded = suite_result(last) if last["exit_code"] == 0 else {}
                 if (any(last[k] != check[k] for k in ("command", "exit_code", "summary"))
-                        or ("collected" in result and suite_result(last) != suite_result(result))):
+                        or any(recorded.get(k) != value for k, value in suite.items())):
                     raise Failure("host_result_mismatch", key)
-                result.update(suite_result(last))
+                result.update(recorded)
             result["id"] = key
         results.append(result)
     missing = requirements(state)
@@ -744,6 +786,8 @@ def finish_progress(folder, state, row):
                      seconds=row.get("seconds"), pending_verify=pending(state), preflight=state.get("preflight"),
                      sandbox_probe=row.get("sandbox_probe"), done=state["done"], fix_done=state.get("fix_done", []),
                      elapsed_s=int(time.time() - state["start"]), updated_at=provider.utc_now())
+        if "interruption_detail" in state:
+            event["interruption_detail"] = state["interruption_detail"]
         ws.save(path, event)
     except (OSError, Failure, ValueError):
         pass  # Progress is advisory. Never mask the actual outcome.
@@ -898,6 +942,8 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("review_changed")
         progress = host_check(state, data)
         persist(root, run, state)
+        if isinstance(progress, Failure):
+            raise progress
         return progress
     if action in ("review", "verify"):
         local = action == "verify"
@@ -924,6 +970,8 @@ def execute(root, run, state, action, data, timeout, tools):
             report = dict(status="interrupted", done=state["done"], build="unverified", tests="unverified",
                           summary="Сохранённая копия без подтверждённого отчёта. Проверьте все задания вручную.",
                           reason=state.get("interruption", "unknown"))
+            if "interruption_detail" in state:
+                report["interruption_detail"] = state["interruption_detail"]
         if local:
             path = ws.child(folder, f"verify-{state['attempt']}.json")
             report["verify_report"] = path.relative_to(root).as_posix()
@@ -1092,10 +1140,10 @@ def execute(root, run, state, action, data, timeout, tools):
             report["check_diagnostics"] = row["check_diagnostics"]
     try:
         issues.extend(validate_report(state, report))
-    except Failure:
-        row["result"] = "invalid_report"
+    except Failure as exc:
+        row.update(result=exc.code, detail=exc.detail)
         if not native:
-            state.update(status="interrupted", interruption="invalid_report")
+            state.update(status="interrupted", interruption=exc.code, interruption_detail=exc.detail)
             finish_progress(folder, state, row)
         persist(root, run, state)
         record(root, row)

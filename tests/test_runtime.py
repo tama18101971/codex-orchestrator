@@ -493,6 +493,65 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(entry["warning_delta"], 1)
             self.call("accept")
 
+    def test_host_finish_keeps_failed_outcome_with_missing_collection(self):
+        self.start(required_checks={"K.target": "tests"})
+        with patch.object(p, "process", side_effect=self.fake):
+            digest = self.call("run")["changes"]["digest"]
+        common = dict(digest=digest, id="K.target")
+        start = dict(common, event="start", command="pytest")
+        failed = dict(common, event="finish", exit_code=1, summary="60 passed, 3 failed, 4 errors",
+                      passed=60, failed=3, errors=4, deselected=2)
+        self.call("host-check", start)
+        progress = self.call("host-check", failed)
+        self.assertIsNone(progress["current"])
+        self.assertEqual(progress["results"]["K.target"]["errors"], 4)
+        self.assertEqual(progress["runs"]["K.target"][0]["deselected"], 2)
+
+        self.call("host-check", dict(start, retry_reason="confirm original outcome"))
+        progress = self.call("host-check", dict(failed, collected=None))
+        self.assertIsNone(progress["current"])
+        last = progress["runs"]["K.target"][-1]
+        self.assertEqual(last["collection_error"], dict(code="invalid_collection", detail="collected_required"))
+        self.assertEqual(last["exit_code"], 1)
+        self.assertEqual(last["summary"], failed["summary"])
+        self.assertEqual(last["reported_counts"], dict(passed=60, failed=3, errors=4, deselected=2))
+        self.assertEqual(self.call("status")["host_progress"]["runs"]["K.target"][-1], last)
+        verify = dict(digest=digest, reason="K", checks=["recorded"], report=dict(REPORT, build="skipped"))
+        with self.assertRaisesRegex(p.Failure, "local_check_failed"):
+            self.call("verify", verify)
+        self.call("fix", dict(feedback="address failed tests"))
+
+    def test_host_finish_can_correct_collection_without_another_start(self):
+        self.start(required_checks={"K.target": "tests"})
+        with patch.object(p, "process", side_effect=self.fake):
+            digest = self.call("run")["changes"]["digest"]
+        common = dict(digest=digest, id="K.target")
+        start = dict(common, event="start", command="pytest")
+        end = dict(common, event="finish", exit_code=0, summary="10 passed", passed=10, deselected=2)
+        self.call("host-check", start)
+        with self.assertRaisesRegex(p.Failure, "invalid_collection"):
+            self.call("host-check", dict(end, collected=None))
+        status = self.call("status")
+        current = status["host_progress"]["current"]
+        self.assertEqual(current["unvalidated_finish"]["reported_counts"], dict(passed=10, deselected=2))
+        self.assertEqual(current["unvalidated_finish"]["exit_code"], 0)
+        self.assertIn("K.target", status["pending_verify"])
+        verify = dict(digest=digest, reason="K", checks=["recorded"], report=dict(REPORT, build="skipped"))
+        with self.assertRaisesRegex(p.Failure, "host_check_active"):
+            self.call("verify", verify)
+        with self.assertRaisesRegex(p.Failure, "invalid_collection"):
+            self.call("host-check", end)
+        with self.assertRaisesRegex(p.Failure, "host_result_mismatch"):
+            self.call("host-check", dict(end, exit_code=1, collected=12, skipped=0, failed=0))
+        result = self.call("host-check", dict(end, collected=12, skipped=0, failed=0))
+        last = result["runs"]["K.target"][0]
+        self.assertEqual(last["started_at"], current["started_at"])
+        self.assertEqual(last["collected"], 12)
+        self.assertEqual(result["completed"], ["K.target"])
+        verify_check = self.call("verify", verify)["report"]["local_verification"]["checks"][0]
+        self.assertEqual(verify_check["collected"], 12)
+        self.assertEqual(verify_check["deselected"], 2)
+
     def test_host_failures_survive_fix(self):
         self.start(required_checks={"K": "tests"})
         with patch.object(p, "process", side_effect=self.fake):
@@ -1166,6 +1225,43 @@ class Runtime(unittest.TestCase):
         self.assertEqual(row["check_results"], [dict(
             command_index=1, kind="test", tool="pytest", exit_code=0, status="passed")])
         self.assertFalse(row["test_evidence"])
+
+    def test_invalid_progress_diagnostic_survives_run_and_recovery(self):
+        unsafe_text = "private worker text"
+        for done, reason, position, received in (
+                ([1, 3], "out_of_sequence", 2, [1, 3]),
+                ([1, 2, 3, 4], "out_of_range", 4, [1, 2, 3, 4]),
+                ([1, True, unsafe_text], "expected_integer", 2, [1, None, None]),
+                (unsafe_text, "expected_list", None, None)):
+            with self.subTest(done=done):
+                self.start(stages=[dict(tasks=["a", "b", "c"], scope=["src/"])])
+                def worker(args, prompt, work, *rest):
+                    self.fake(args, prompt, work, *rest)
+                    checks = work / o.PROGRESS
+                    checks.write_bytes(checks.read_bytes().replace(b"[ ] T", b"[x] T"))
+                    return 0, events(dict(REPORT, done=done)), b""
+                with patch.object(p, "process", side_effect=worker), \
+                        self.assertRaisesRegex(p.Failure, "invalid_progress") as error:
+                    self.call("run")
+                detail = error.exception.detail
+                self.assertEqual((detail["reason"], detail["task_count"], detail["saved_done"]), (reason, 3, [1, 2, 3]))
+                self.assertEqual(detail.get("position"), position)
+                self.assertEqual(detail.get("received_done"), received)
+                status = self.call("status")
+                self.assertEqual(status["interruption"], "invalid_progress")
+                self.assertEqual(status["interruption_detail"], detail)
+                self.assertEqual(status["progress"]["result"], "invalid_progress")
+                self.assertEqual(status["progress"]["interruption_detail"], detail)
+                self.assertNotIn(unsafe_text, str(status))
+                usage = self.root / ws.STATE / "stats/usage.jsonl"
+                row = json.loads(usage.read_bytes().splitlines()[-1])
+                self.assertEqual((row["result"], row["detail"]), ("invalid_progress", detail))
+                self.assertNotIn(unsafe_text.encode(), usage.read_bytes())
+                with self.assertRaisesRegex(p.Failure, "review_required"):
+                    self.call("accept")
+                review = self.call("review")
+                self.assertEqual(review["report"]["interruption_detail"], detail)
+                self.assertEqual(review["changes"]["paths"], ["src/main.c"])
 
     def test_untrusted_progress_and_scope(self):
         self.start(stages=[dict(tasks=["test"], scope=[])] * 2)

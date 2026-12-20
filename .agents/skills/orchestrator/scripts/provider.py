@@ -750,14 +750,14 @@ def interpret(code, stdout, stderr, stats):
         report = extract_report(last)
         if not isinstance(report, dict) or report["status"] not in ("done", "blocked", "partial"):
             raise ValueError
-        if not isinstance(report["summary"], str) or not isinstance(report["done"], list):
+        if not isinstance(report["summary"], str):
             raise ValueError
         for key in ("build", "tests"):
             if report[key] not in ("passed", "failed", "skipped"):
                 raise ValueError
     except (ValueError, KeyError, TypeError):
         raise Failure("invalid_report") from None
-    return {k: report[k] for k in ("status", "done", "summary", "build", "tests")}
+    return {k: report.get(k) for k in ("status", "done", "summary", "build", "tests")}
 
 
 def upstream(timeout):
