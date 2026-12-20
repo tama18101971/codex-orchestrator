@@ -69,6 +69,102 @@ class Runtime(unittest.TestCase):
         (work / "src/main.c").write_bytes(b"second\n" if "part2" in prompt else b"edited\n")
         return 0, events(REPORT), SECRET.encode()
 
+    def test_interim_checkpoint_and_recovery(self):
+        self.start()
+
+        def timeout(args, prompt, work, env, timeout):
+            self.fake(args, prompt, work, env, timeout)
+            self.assertIn(o.NOTES, prompt)
+            (work / o.NOTES).write_text("Остался pytest", encoding="utf-8")
+            progress = work / o.PROGRESS
+            progress.write_bytes(progress.read_bytes().replace(b"[ ]", b"[x]"))
+            raise p.Failure("timeout")
+
+        with patch.object(p, "process", side_effect=timeout), self.assertRaisesRegex(p.Failure, "timeout"):
+            self.call("run")
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        interim = json.loads((folder / "interim-1.json").read_bytes())
+        self.assertEqual(self.call("status")["interim_report"], interim)
+        self.assertEqual(interim["done"], [1])
+        self.assertEqual(interim["changed_paths"], ["src/main.c"])
+        self.assertEqual(interim["summary"], "Остался pytest")
+        self.assertFalse((folder / "work" / o.NOTES).exists())
+        self.assertEqual(self.call("review")["report"]["status"], "interrupted")
+        self.call("fix", dict(feedback="finish"))
+
+        def finish(args, prompt, work, env, timeout):
+            self.assertEqual((work / o.NOTES).read_text(encoding="utf-8"), interim["summary"])
+            (work / o.NOTES).write_text(SECRET)
+            return self.fake(args, prompt, work, env, timeout)
+
+        with patch.object(p, "process", side_effect=finish):
+            self.call("run")
+        for path in folder.glob("interim-*.json"):
+            self.assertNotIn(SECRET.encode(), path.read_bytes())
+
+    def test_required_host_checks(self):
+        checks = {"G.focus": "tests", "K.lint": "other"}
+        self.start(required_checks=checks, environments={"G": "C:/gui/python.exe", "K": "C:/core/python.exe"})
+        self.assertEqual(self.call("status")["pending_verify"], checks)
+
+        def finish(*args):
+            self.assertIn("host_only", args[1])
+            self.fake(*args)
+            return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+
+        with patch.object(p, "process", side_effect=finish):
+            initial = self.call("run")
+        self.assertEqual(initial["status"], "review")
+        with self.assertRaisesRegex(p.Failure, "verify_required"):
+            self.call("accept")
+        payload = dict(digest=initial["changes"]["digest"], reason="host", report=dict(REPORT, build="skipped"),
+                       checks=[dict(id="G.focus", kind="tests", command="pytest", exit_code=0, summary="1 passed")])
+        with self.assertRaisesRegex(p.Failure, "missing_required_checks"):
+            self.call("verify", payload)
+        payload["checks"].append(dict(id="K.lint", kind="other", command="ruff check", exit_code=0, summary="ok"))
+        self.assertEqual(self.call("verify", payload)["pending_verify"], {})
+        self.assertEqual(self.call("status")["pending_verify"], {})
+        self.assertEqual(self.call("accept")["status"], "complete")
+        self.assertEqual(self.call("status")["pending_verify"], {})
+
+    def test_legacy_host_interpreters_and_grants(self):
+        stage = dict(tasks=["K C:/foo/.venv/Scripts/python.exe, G C:/gui/Scripts/python.exe."])
+        self.assertEqual(o.preflight(stage, ()), {"K": "host_only", "G": "host_only"})
+        path = Path(sys.executable).resolve()
+        stage = dict(tasks=["task"], environments={"K": str(path), "G": str(path.parent / "absent.exe")})
+        self.assertEqual(o.preflight(stage, [path.parent]), {"K": "provided", "G": "unavailable"})
+
+    def test_cli_error_safe_detail(self):
+        self.start()
+        error = ("HTTP 418 invalid JSON " + SECRET + " private").encode()
+        with patch.object(p, "process", return_value=(1, b"", error)), self.assertRaisesRegex(p.Failure, "cli_error"):
+            self.call("run")
+        detail = self.call("status")["interruption_detail"]
+        self.assertEqual(detail["http_status"], 418)
+        self.assertEqual(detail["category"], "cli_error")
+        self.assertIn("invalid_response", detail["message"])
+        journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
+        self.assertEqual(json.loads(journal)["cli_diagnostic"], detail)
+        self.assertNotIn(SECRET.encode(), journal)
+        self.assertNotIn(b"private", journal)
+
+    def test_process_measures_completed_commands(self):
+        item = dict(type="command_execution", id="cmd1")
+        lines = [json.dumps(dict(type="item." + kind, item=item)) for kind in ("started", "completed")]
+        script = f"import time;print({lines[0]!r},flush=True);time.sleep(.12);print({lines[1]!r})"
+        code, stdout, _, durations = p.process([sys.executable, "-c", script], "", self.root,
+                                               p.isolated_env(self.root), 5)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.decode().splitlines(), lines)
+        self.assertEqual(len(durations), 1)
+        self.assertGreater(durations[0], 0)
+
+    def test_msys_direct_shell_handoff(self):
+        stats = dict(commands=0, successful_commands=0)
+        p.evidence(dict(type="command_execution", command="bash -n install.sh", exit_code=1,
+                        aggregated_output="NtCreateDirectoryObject 0xC0000022"), stats, {})
+        self.assertEqual(stats["msys_checks"], {"msys.bash.1": "other"})
+
     def test_native_legacy_roundtrip(self):
         self.start("$orchestrator SOL -- x=y\n  task", resolved_model="native-id")
         assignment = self.call("run")
@@ -216,6 +312,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.call("status")["endpoint"], tag)
         journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
         self.assertEqual([json.loads(r)["endpoint"] for r in journal.splitlines()], [tag] * 3)
+        self.assertTrue(all(json.loads(r)["provider_seconds"] >= 0 for r in journal.splitlines()))
         self.assertNotIn(SECRET.encode(), journal)
 
     def test_pinned_run_requires_routed_response(self):
@@ -424,6 +521,7 @@ class Runtime(unittest.TestCase):
             result = self.call("run")
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["report"]["issues"], ["unverified_tests"])
+        self.assertEqual(self.call("status")["pending_verify"], {"msys.pytest.2": "tests"})
         self.assertEqual(result["report"]["check_diagnostics"], {"tests": ["windows_msys_access_denied"]})
         checks = result["metrics"]["check_results"]
         self.assertEqual(checks, [

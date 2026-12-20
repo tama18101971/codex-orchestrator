@@ -158,7 +158,7 @@ def isolated_env(directory):
 def tool_settings(work, tools, fs, readonly):
     """Expose the current Python and explicitly selected SDKs to command tools."""
     paths = []
-    variables = {"PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"}
+    variables = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"}
     for path in tools:
         if (path / "penv").is_dir() and (path / "platforms").is_dir():
             for sub in ("penv", "python3", "packages", "platforms"):
@@ -184,7 +184,18 @@ def tool_settings(work, tools, fs, readonly):
     return {"shell_environment_policy.set." + k: v for k, v in variables.items()}
 
 
-def arguments(work, info, effort, readonly=False, tools=(), base_url=None):
+def patch_tool(directory, binary):
+    # Pass a single Unicode argument directly, bypassing cmd.exe quoting and MSYS.
+    (directory / "apply_patch.cmd").write_bytes(
+        b'@echo off\r\npython.exe -I -B "%~dp0patch.py"\r\n')
+    (directory / "patch.py").write_text(
+        "import subprocess, sys\n"
+        "patch = sys.stdin.buffer.read().decode('utf-8-sig').strip().replace('\\r\\n', '\\n')\n"
+        f"sys.exit(subprocess.call([{binary!r}, '--codex-run-as-apply-patch', patch]))\n",
+        encoding="utf-8")
+
+
+def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helper=None):
     binary = shutil.which("codex")
     if not binary or Path(binary).suffix.lower() in (".cmd", ".bat"):
         raise Failure("codex_binary_required")
@@ -213,6 +224,9 @@ def arguments(work, info, effort, readonly=False, tools=(), base_url=None):
     if info.get("context"):
         settings["model_context_window"] = int(info["context"])
     fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
+    if helper is not None:
+        patch_tool(helper, binary)
+        tools = (helper, *tools)
     settings.update(tool_settings(work, tools, fs, readonly))
     for key, value in settings.items():
         args.extend(["-c", key + "=" + json.dumps(value, ensure_ascii=False)])
@@ -221,11 +235,36 @@ def arguments(work, info, effort, readonly=False, tools=(), base_url=None):
     return args
 
 
+def collect_events(stream, lines, durations):
+    starts = {}
+    with stream:
+        for line in stream:
+            now = time.monotonic()
+            lines.append(line)
+            try:
+                event = json.loads(line)
+                item = event["item"]
+                if item["type"] != "command_execution":
+                    continue
+                key = item["id"]
+                if event["type"] == "item.started":
+                    starts[key] = now
+                elif event["type"] == "item.completed" and key in starts:
+                    durations.append(now - starts.pop(key))
+            except (KeyError, ValueError, TypeError):
+                continue
+
+
 def process(args, prompt, work, env, timeout):
     with subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=os.name != "nt") as child:
+        # Timestamp JSONL on receipt. communicate still drains stderr and enforces the deadline.
+        lines, durations = [], []
+        reader = threading.Thread(target=collect_events, args=(child.stdout, lines, durations), daemon=True)
+        child.stdout = None
+        reader.start()
         try:
-            stdout, stderr = child.communicate(prompt.encode(), timeout=timeout)
+            _, stderr = child.communicate(prompt.encode(), timeout=timeout)
         except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
             if os.name == "nt":
                 try:
@@ -240,17 +279,15 @@ def process(args, prompt, work, env, timeout):
                     pass
             child.kill()
             child.wait()
-            if isinstance(exc, KeyboardInterrupt):
-                raise Failure("cancelled") from None
-            # Windows may only deliver the buffered stdout after the pipes close.
-            try:
-                stdout, _ = child.communicate(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                stdout = exc.output or b""
-            error = Failure("timeout")
-            error.metrics = interrupted_checks(stdout)
+            reader.join(5)
+            error = Failure("cancelled" if isinstance(exc, KeyboardInterrupt) else "timeout")
+            error.metrics = interrupted_checks(b"".join(lines))
+            error.metrics.update(command_seconds=round(sum(durations), 4), timed_commands=len(durations))
             raise error from None
-        return child.returncode, stdout, stderr
+        reader.join(5)
+        if reader.is_alive():
+            raise Failure("incomplete_stream")
+        return child.returncode, b"".join(lines), stderr, durations
 
 
 def extract_report(text):
@@ -424,6 +461,13 @@ def evidence(item, stats, latest):
         elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
             platform_error = "windows_msys_access_denied"
     checks, reason = verification_commands(command)
+    if platform_error == "windows_msys_access_denied":
+        stats["tool_error"] = platform_error
+        # A patch failure is an editing problem, not a required test.
+        if checks or re.search(r"\bbash(?:\.exe)?['\"]?\s+-n\b", command, re.I):
+            for kind, tool in checks or [("other", "bash")]:
+                key = f"msys.{tool}.{stats['commands']}"
+                stats.setdefault("msys_checks", {})[key] = "tests" if kind == "test" else kind
     if reason and not checks:
         stats.setdefault("command_diagnostics", []).append(
             dict(command_index=stats["commands"], reason=reason, command_exit_code=exit_code))
@@ -513,8 +557,23 @@ def interpret(code, stdout, stderr, stats):
                 delay = str(max(0, int(calendar.timegm(when) - time.time()) + 1))
             except ValueError:
                 pass
-        category = classify(message)
-        detail = ""
+        http = stats.get("http_status")
+        if http is None:
+            found = re.search(r"(?:\bHTTP(?:/\d(?:\.\d)?)?|\bstatus(?: code)?|^)\s*[:=]?\s*([45]\d\d)\b",
+                              message, re.I | re.M)
+            http = int(found[1]) if found else None
+        category = classify(str(http)) if http and http >= 400 else classify(message)
+        # Allow-list summaries only. Neither paths, free text nor response bodies are safe.
+        reason = network_reason(message) or next((label for pattern, label in [
+            (r"context length|context window", "context_limit"),
+            (r"invalid json|failed to parse", "invalid_response"),
+            (r"permission denied|access is denied", "access_denied"),
+            (r"stream ended|stream closed", "stream_ended"),
+        ] if re.search(pattern, message, re.I)), category)
+        detail = dict(source="cli", category=category, http_status=http, reason=reason,
+                      message=f"CLI exit {code}: {reason}", exit_code=code, partial=ran_tools or last is not None)
+        stats["cli_diagnostic"] = detail
+        stats["http_status"] = http
         if category == "network":
             detail = dict(source="cli", reason=network_reason(message), exit_code=code,
                           partial=ran_tools or last is not None)
@@ -591,10 +650,12 @@ class RoutedResponses(BaseHTTPRequestHandler):
             self.send_error(504)
             return
         started = False
+        start = time.monotonic()
         try:
             with closing(upstream(remaining)) as conn:
                 conn.request("POST", "/api/v1/responses", payload, headers)
                 response = conn.getresponse()
+                server.stats["http_status"] = response.status
                 server.stats["routed_requests"] += 1
                 if response.status == 200:
                     server.stats["routed_ok"] += 1
@@ -618,6 +679,9 @@ class RoutedResponses(BaseHTTPRequestHandler):
             server.network_error = network_reason(str(exc)) or "request_failed"
             if not started:
                 self.send_error(502)
+        finally:
+            server.stats["provider_seconds"] = round((server.stats.get("provider_seconds") or 0)
+                                                      + time.monotonic() - start, 4)
 
 
 @contextmanager
@@ -656,6 +720,7 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
         raise Failure("secret_in_prompt")
     end = time.monotonic() + timeout
     stats["timeout_s"] = timeout
+    stats.setdefault("provider_seconds", None)
     info = None
     for attempt in range(3):
         try:
@@ -672,17 +737,24 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                                  catalog_quantization=info["quantization"])
             if len(prompt.encode()) > min(65536, info.get("context") or 65536):
                 raise Failure("prompt_too_large")
-            with tempfile.TemporaryDirectory(prefix="worker-config-") as directory:
+            stats.pop("cli_diagnostic", None)
+            stats.pop("http_status", None)
+            with tempfile.TemporaryDirectory(prefix="worker-config-") as directory, \
+                    tempfile.TemporaryDirectory(prefix="worker-tools-") as helper:
                 env = isolated_env(directory)
                 before = stats.get("routed_ok", 0)
                 with route(info, env, stats, end) as (base_url, relay):
-                    args = arguments(work, info, effort, readonly, tools, base_url)
+                    args = arguments(work, info, effort, readonly, tools, base_url,
+                                     Path(helper).resolve() if os.name == "nt" and not readonly else None)
                     stats["launches"] += 1
                     result = process(args, prompt, work, env, max(0, end - time.monotonic()))
             if relay and relay.mismatch:
                 raise Failure("endpoint_mismatch", endpoint)
             try:
-                report = interpret(*result, stats)
+                if len(result) == 4:
+                    durations = result[3]
+                    stats.update(command_seconds=round(sum(durations), 4), timed_commands=len(durations))
+                report = interpret(*result[:3], stats)
             except Failure as exc:
                 if relay and relay.network_error and exc.code in ("overloaded", "network", "cli_error"):
                     error = Failure("network", dict(source="relay", reason=relay.network_error))
@@ -695,7 +767,10 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                 stats["confirmed_provider"] = relay.provider_name
             return report
         except Failure as exc:
-            if exc.code == "timeout":
+            if (info and info.get("provider_name") and stats.get("routed_ok")
+                    and stats.get("provider_confirmations") == stats["routed_ok"] and exc.code != "endpoint_mismatch"):
+                stats["confirmed_provider"] = info["provider_name"]
+            if exc.code in ("timeout", "cancelled"):
                 stats.update(getattr(exc, "metrics", {}))
             if (exc.code not in RETRY or attempt == 2 or getattr(exc, "partial", False)
                     or not unchanged()):

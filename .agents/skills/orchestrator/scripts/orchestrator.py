@@ -21,11 +21,12 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.5.0"
+SKILL_VERSION = "0.6.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
            "files", "added", "removed", "build", "tests", "confirmed_model", "confirmed_effort")
+NOTES = "WORKER-REPORT.md"
 PROGRESS = "WORKER-CHECKLIST.md"
 
 
@@ -96,6 +97,18 @@ def create(data):
     if not isinstance(stages, list) or not stages:
         raise Failure("empty_plan")
     for stage in stages:
+        for field in ("required_checks", "environments"):
+            if field in data:
+                stage.setdefault(field, data[field])
+            values = stage.get(field, {})
+            if not isinstance(values, dict) or any(
+                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", key)
+                    or not isinstance(value, str) or not value.strip() for key, value in values.items()):
+                raise Failure("invalid_" + field)
+            if values and parsed["provider"] != "openrouter":
+                raise Failure("external_only")
+        if any(kind not in ("build", "tests", "other") for kind in stage.get("required_checks", {}).values()):
+            raise Failure("invalid_required_checks")
         if "read_scope" in data:
             stage.setdefault("read_scope", data["read_scope"])
         if not stage["tasks"] or not isinstance(stage["tasks"], list):
@@ -129,6 +142,8 @@ def markdown(state):
              f"Исполнитель {state['provider']} / {state['model']}, effort={state['effort'] or 'default'}, "
              f"{endpoint}iterations={state['iterations']}", "", f"Статус — {state['status']}"]
     for i, stage in enumerate(state["stages"]):
+        if stage.get("required_checks"):
+            lines.extend(["", f"Проверки хоста на этапе {i+1} — " + json.dumps(stage["required_checks"])])
         if "read_scope" in stage:
             lines.extend(["", f"Дополнительно для чтения на этапе {i+1} — " + ", ".join(stage["read_scope"])])
         done = range(1, len(stage["tasks"]) + 1) if i < state["stage"] else (
@@ -192,6 +207,54 @@ def resume(root, run, state, data):
     return updated
 
 
+def environments(stage):
+    # Legacy plans use a list of host interpreters in the task text.
+    paths = dict(re.findall(r"\b([A-Z])\s+([A-Za-z]:[\\/][^,\n]*?[\\/]python\.exe)\b",
+                            "\n".join(stage["tasks"])))
+    return paths | stage.get("environments", {})
+
+
+def preflight(stage, tools):
+    # Check read grants without executing project-supplied interpreters on the host.
+    grants = [path for path in tools if not (path / "penv").is_dir()]
+    result = {}
+    for name, value in environments(stage).items():
+        path = Path(value)
+        try:
+            if not path.is_absolute() or not any(path.resolve().is_relative_to(root) for root in grants):
+                result[name] = "host_only"
+            elif not path.is_file() or not os.access(path, os.X_OK):
+                result[name] = "unavailable"
+            else:
+                result[name] = "provided"
+        except (OSError, ValueError, RuntimeError):
+            result[name] = "unavailable"
+    return result
+
+
+def requirements(state):
+    if state["provider"] != "openrouter" or state["stage"] >= len(state["stages"]):
+        return {}
+    stage = state["stages"][state["stage"]]
+    checks = dict(stage.get("required_checks", {}))
+    for name in environments(stage):
+        if state.get("preflight", {}).get(name) == "provided":
+            continue
+        if not any(key == name or key.startswith(name + ".") for key in checks):
+            checks[name] = "tests"
+    return checks | state.get("host_checks", {})
+
+
+def pending(state):
+    checks = requirements(state)
+    verification = state.get("report", {}).get("local_verification", {})
+    if state["status"] == "review" and verification.get("digest") == state.get("changes", {}).get("digest"):
+        for check in verification.get("checks", []):
+            if check.get("exit_code") == 0 and checks.get(check.get("id")) == check["kind"]:
+                checks.pop(check["id"])
+    return checks
+
+
 def assignment(state):
     stage = state["stages"][state["stage"]]
     required = list(range(1, len(stage["tasks"]) + 1))
@@ -208,6 +271,22 @@ def assignment(state):
             " Если обязательная проверка недоступна из-за изоляции, укажи status=blocked, "
             "для этой проверки skipped и опиши ограничение в summary, чтобы её можно было повторить локально."
         )
+        access += (
+            f"\nОбновляй служебный {NOTES} (UTF-8, до 8 КиБ) после значимых правок, вместе с чек-листом "
+            "и ПЕРЕД долгими проверками. Запиши изменения, результаты, ограничения и следующий шаг. "
+            "Без секретов, исходников и сырых логов. Прежняя запись относится к прошлой попытке."
+            "\nПри NtCreateDirectoryObject 0xC0000022 не повторяй MSYS, передай проверку хосту."
+        )
+        if os.name == "nt":
+            access += ("\nВ PowerShell используй $OutputEncoding=[Text.UTF8Encoding]::new($false) и "
+                       "$patch | apply_patch.cmd (многострочный текст *** Begin Patch … *** End Patch).")
+    if state.get("preflight"):
+        access += f"\nОкружения до запуска: {state['preflight']}. Перед использованием provided проверь зависимости один раз."
+    if requirements(state):
+        access += ("\n"
+                   f"Обязательные проверки на хосте через verify: {requirements(state)}. "
+                   "Не запускай переданные хосту проверки, не подменяй окружения глобальным Python. "
+                   "Для них укажи skipped, перечисли их в summary. Этот порядок приоритетнее текста заданий.")
     return f"""Выполни этап {state['stage']+1} самостоятельно в текущем рабочем каталоге.
 {access}
 Не запускай Codex, других агентов, оркестратор, операции записи Git, публикацию или прошивку.
@@ -316,7 +395,18 @@ def local_verification(state, data, changes):
             raise Failure("local_check_failed", len(results) + 1)
         if check["kind"] != "other" and report[check["kind"]] != "passed":
             raise Failure("invalid_local_checks")
-        results.append({k: check[k] for k in ("kind", "command", "exit_code", "summary")})
+        result = {k: check[k] for k in ("kind", "command", "exit_code", "summary")}
+        if "id" in check:
+            key = check["id"]
+            if not isinstance(key, str) or requirements(state).get(key) != check["kind"]:
+                raise Failure("invalid_check_id")
+            result["id"] = key
+        results.append(result)
+    missing = requirements(state)
+    for result in results:
+        missing.pop(result.get("id"), None)
+    if missing:
+        raise Failure("missing_required_checks", missing)
     for kind in ("build", "tests"):
         if report[kind] == "passed" and not any(check["kind"] == kind for check in results):
             raise Failure("missing_local_check", kind)
@@ -336,6 +426,36 @@ def activity(sandbox):
     return result
 
 
+def read_checklist(sandbox, state):
+    actual = ws.child(sandbox, PROGRESS).read_text(encoding="utf-8-sig").rstrip("\n") + "\n"
+    actual = re.sub(r"(?m)^- \[X\] T", "- [x] T", actual)
+    done = [int(n) for n in re.findall(r"(?m)^- \[x\] T(\d+)\.", actual)]
+    if (done != list(range(1, len(done)+1)) or len(done) < len(state["done"])
+            or actual != checklist(dict(state, done=done))):
+        raise Failure("invalid_checklist")
+    return done
+
+
+def checkpoint(sandbox, folder, state, row, baseline, current):
+    done = state["done"]
+    summary = ""
+    if not state["readonly"]:
+        with ws.child(sandbox, NOTES).open("rb") as stream:
+            raw = stream.read(8193)
+        if len(raw) > 8192 or os.environ[KEY].encode() in raw:
+            return
+        summary = raw.decode("utf-8-sig").strip()
+        done = read_checklist(sandbox, state)
+    paths = sorted(f for f in baseline.keys() | current.keys()
+                   if f not in (PROGRESS, NOTES) and baseline.get(f) != current.get(f))
+    report = dict(status="interim", stage=state["stage"] + 1, attempt=state["attempt"], done=done,
+                  summary=summary, changed_paths=paths, check_results=row.get("check_results", []),
+                  updated_at=datetime.now(timezone.utc).isoformat())
+    if os.environ[KEY] not in json.dumps(report, ensure_ascii=False):
+        ws.save(ws.child(folder, f"interim-{state['attempt']}.json"), report)
+        state["interim_report"] = report
+
+
 def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
     # Publish counts only. Never log command lines, worker output or file contents.
     previous = baseline
@@ -349,12 +469,13 @@ def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
             event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"],
                          elapsed_s=int(time.time() - state["start"]), launches=row["launches"],
                          changed_files=sum(baseline.get(f) != current.get(f)
-                                           for f in baseline.keys() | current.keys() if f != PROGRESS),
+                                           for f in baseline.keys() | current.keys() if f not in (PROGRESS, NOTES)),
                          idle_files_s=int(time.monotonic() - last_change),
                          updated_at=datetime.now(timezone.utc).isoformat())
             ws.save(ws.child(folder, "progress.json"), event)
             logging.getLogger("progress").info(json.dumps(event))
-        except (Failure, OSError):
+            checkpoint(sandbox, folder, state, row, baseline, current)
+        except (Failure, OSError, ValueError):
             pass  # A file may disappear during a check.
         stop.wait(interval)
 
@@ -377,14 +498,17 @@ def external(root, folder, state, row, timeout, tools):
             raise Failure("temporary_directory_inside_project")
         ws.copy(work if work.exists() else base, sandbox)
         progress = sandbox / PROGRESS
-        if progress.exists():
+        if progress.exists() or (not state["readonly"] and (sandbox / NOTES).exists()):
             raise Failure("checklist_conflict")
         initial = checklist(state)
         if not state["readonly"]:
             progress.write_text(initial, encoding="utf-8")
+            prior = state.get("interim_report", {}).get("summary", "")
+            (sandbox / NOTES).write_text(prior, encoding="utf-8", newline="")
+        baseline = activity(sandbox)
         original = ws.index(sandbox)
         stop = threading.Event()
-        watcher = threading.Thread(target=monitor, args=(sandbox, folder, state, row, stop, activity(sandbox)),
+        watcher = threading.Thread(target=monitor, args=(sandbox, folder, state, row, stop, baseline),
                                    daemon=True)
         watcher.start()
         try:
@@ -394,16 +518,17 @@ def external(root, folder, state, row, timeout, tools):
         finally:
             stop.set()
             watcher.join()
+            for key, kind in row.get("msys_checks", {}).items():
+                state.setdefault("host_checks", {})[key] = kind
+            try:
+                checkpoint(sandbox, folder, state, row, baseline, activity(sandbox))
+            except (Failure, OSError, ValueError):
+                pass  # Keep the last complete checkpoint even during a partial write.
             done = state["done"]
             if not state["readonly"]:
-                ws.child(sandbox, PROGRESS)
-                actual = progress.read_text(encoding="utf-8-sig").rstrip("\n") + "\n"
-                actual = re.sub(r"(?m)^- \[X\] T", "- [x] T", actual)
+                ws.child(sandbox, NOTES).unlink(missing_ok=True)
+                done = read_checklist(sandbox, state)
                 progress.unlink()
-                done = [int(n) for n in re.findall(r"(?m)^- \[x\] T(\d+)\.", actual)]
-                if (done != list(range(1, len(done)+1)) or len(done) < len(state["done"])
-                        or actual != checklist(dict(state, done=done))):
-                    raise Failure("invalid_checklist")
             candidate = folder / ("candidate-" + str(state["attempt"]))
             ws.copy(sandbox, candidate)
             if work.exists():
@@ -453,7 +578,7 @@ def execute(root, run, state, action, data, timeout, tools):
                           reason=state.get("interruption", "unknown"))
         state.update(status="review", changes=changes, report=report)
         persist(root, run, state)
-        return dict(status="review", changes=changes, report=report, executor_report=state.get("executor_report"))
+        return dict(status="review", changes=changes, report=report, pending_verify=pending(state), executor_report=state.get("executor_report"))
     if action == "diff":
         if native:
             raise Failure("use_project_git_diff")
@@ -461,6 +586,10 @@ def execute(root, run, state, action, data, timeout, tools):
     if action == "accept":
         if phase != "review":
             raise Failure("review_required")
+        if pending(state):
+            raise Failure("verify_required", pending(state))
+        for key in ("host_checks", "preflight", "interim_report"):
+            state.pop(key, None)
         if not native:
             ws.apply(root, folder, scope, state["changes"], included(stage))
         state.pop("interruption", None)
@@ -508,6 +637,8 @@ def execute(root, run, state, action, data, timeout, tools):
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
         row = stats_row(state)
         state["status"] = "interrupted"
+        state["preflight"] = preflight(stage, tools)
+        row["preflight"] = state["preflight"]
         reviewed_before = state.pop("changes", None)
         state.pop("report", None)
         state.pop("interruption", None)
@@ -535,7 +666,7 @@ def execute(root, run, state, action, data, timeout, tools):
             state["interruption"] = row["result"]
             if row["result"] == "outside_scope":
                 row["outside_scope"] = exc.detail
-            if row["result"] == "network":
+            if row["result"] == "network" or (row.get("cli_diagnostic") and getattr(exc, "detail", None)):
                 state["interruption_detail"] = row["detail"] = exc.detail
             persist(root, run, state)
             record(root, row)
@@ -573,7 +704,8 @@ def execute(root, run, state, action, data, timeout, tools):
     row.update(build=report["build"], tests=report["tests"], result=state["status"])
     persist(root, run, state)
     record(root, row)
-    return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row)
+    return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row,
+                pending_verify=pending(state))
 
 
 def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=()):
@@ -619,6 +751,12 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
             result["skill_version"] = SKILL_VERSION
+            if state["provider"] == "openrouter":
+                result["pending_verify"] = pending(state)
+                result["attempt"] = state["attempt"]
+                for key in ("interim_report", "preflight"):
+                    if key in state:
+                        result[key] = state[key]
             if "executor_report" in state:
                 result["executor_report"] = state["executor_report"]
             elif state["status"] == "blocked" and not state["report"].get("issues"):
