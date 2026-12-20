@@ -22,7 +22,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.9.0"
+SKILL_VERSION = "0.10.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -88,6 +88,12 @@ def parse(command):
     return dict(params, task=task)
 
 
+def check_commands(commands, required):
+    if (not isinstance(commands, dict) or commands.keys() != required.keys()
+            or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands.values())):
+        raise Failure("invalid_host_commands")
+
+
 def create(data):
     parsed = parse(data["command"])
     if "task" not in parsed:
@@ -110,6 +116,12 @@ def create(data):
                 raise Failure("external_only")
         if any(kind not in ("build", "tests", "other") for kind in stage.get("required_checks", {}).values()):
             raise Failure("invalid_required_checks")
+        if "host_commands" in data:
+            stage.setdefault("host_commands", data["host_commands"])
+        if "host_commands" in stage:
+            if parsed["provider"] != "openrouter":
+                raise Failure("external_only")
+            check_commands(stage["host_commands"], stage.get("required_checks", {}))
         if "read_scope" in data:
             stage.setdefault("read_scope", data["read_scope"])
         if not stage["tasks"] or not isinstance(stage["tasks"], list):
@@ -170,6 +182,8 @@ def markdown(state):
     for i, stage in enumerate(state["stages"]):
         if stage.get("required_checks"):
             lines.extend(["", f"Проверки хоста на этапе {i+1} — " + json.dumps(stage["required_checks"])])
+        if stage.get("host_commands"):
+            lines.append("Команды хоста — " + json.dumps(stage["host_commands"], ensure_ascii=False))
         if "read_scope" in stage:
             lines.extend(["", f"Дополнительно для чтения на этапе {i+1} — " + ", ".join(stage["read_scope"])])
         done = range(1, len(stage["tasks"]) + 1) if i < state["stage"] else (
@@ -217,6 +231,10 @@ def resume(root, run, state, data):
     if updated == state:
         return state
 
+    return update_plan(root, run, state, updated)
+
+
+def update_plan(root, run, state, updated):
     # A catalog lookup can take several seconds. Don't overwrite a concurrent edit.
     path = ws.child(run, "state.json")
     original = path.read_bytes()
@@ -301,7 +319,9 @@ def assignment(state):
             "для этой проверки skipped и опиши ограничение в summary, чтобы её можно было повторить локально."
         )
         access += (
-            f"\nОбновляй служебный {NOTES} (UTF-8, до 8 КиБ) после значимых правок, вместе с чек-листом "
+            f"\nСразу после изучения задания, до первой правки проекта запиши в {NOTES} "
+            "план этой попытки, первый проверяемый результат и ограничения. "
+            "Обновляй запись (UTF-8, до 8 КиБ) после значимых правок, вместе с чек-листом "
             "и ПЕРЕД долгими проверками. Запиши изменения, результаты, ограничения и следующий шаг. "
             "Без секретов, исходников и сырых логов. Прежняя запись относится к прошлой попытке."
             "\nПри NtCreateDirectoryObject 0xC0000022 не повторяй MSYS, передай проверку хосту."
@@ -320,6 +340,11 @@ def assignment(state):
                    f"Обязательные проверки на хосте через verify: {requirements(state)}. "
                    "Не запускай переданные хосту проверки, не подменяй окружения глобальным Python. "
                    "Для них укажи skipped, перечисли их в summary. Если остались только эти проверки, укажи status=done. Этот порядок приоритетнее текста заданий.")
+    if state["provider"] == "openrouter":
+        access += ("\nПри приближении лимита заверши текущий шаг, сохрани доступные отметки и отчёт, "
+                   "не начинай долгих операций. Для незаконченной работы по лимиту верни status=partial "
+                   "с выполненными по порядку пунктами и точным следующим шагом.")
+    statuses = "done, partial или blocked" if state["provider"] == "openrouter" else "done или blocked"
     return f"""Выполни этап {state['stage']+1} самостоятельно в текущем рабочем каталоге.
 {access}
 Не запускай Codex, других агентов, оркестратор, операции записи Git, публикацию или прошивку.
@@ -329,8 +354,8 @@ def assignment(state):
 {checklist(state)}{fixes(state)}
 Замечания к выполненному этапу (исправь даже при отмеченных пунктах): {state['feedback']}
 Ответ только JSON, без Markdown. Для status=done перечисли ВСЕ пункты этапа, включая выполненные ранее.
-При неполном выполнении укажи status=blocked, в done только выполненные пункты по порядку с 1, в summary причину.
-{{"status":"done или blocked","done":{required},"summary":"изменения, команды, результаты и проблемы",
+При блокировке укажи status=blocked, в done только выполненные пункты по порядку с 1, в summary причину.
+{{"status":"{statuses}","done":{required},"summary":"изменения, команды, результаты и проблемы",
 "build":"passed или failed или skipped","tests":"passed или failed или skipped"}}"""
 
 
@@ -350,7 +375,7 @@ def record(root, row, journal="usage"):
 
 
 def validate_report(state, report):
-    if (not isinstance(report, dict) or report.get("status") not in ("done", "blocked") or
+    if (not isinstance(report, dict) or report.get("status") not in ("done", "blocked", "partial") or
             not isinstance(report.get("summary"), str) or
             any(report.get(k) not in ("passed", "failed", "skipped", "unverified") for k in ("build", "tests"))):
         raise Failure("invalid_report")
@@ -363,6 +388,8 @@ def validate_report(state, report):
     issues = []
     if report["status"] == "blocked":
         issues.append("executor_blocked")
+    if report["status"] == "partial":
+        issues.append("partial_work")
     if len(done) < count:
         issues.append("incomplete_done")
     for field in ("build", "tests"):
@@ -410,6 +437,60 @@ def independent_report(state, data):
         role="orchestrator", timestamp=datetime.now(timezone.utc).isoformat())
 
 
+def planned_commands(state):
+    return state["stages"][state["stage"]].get("host_commands", {})
+
+
+def check_plan(state):
+    commands = planned_commands(state)
+    access = state.get("preflight", {})
+    return {key: dict(kind=kind, command=commands.get(key),
+                      reason="windows_msys_access_denied" if key in state.get("host_checks", {})
+                      else access.get(key.split(".")[0], "required"))
+            for key, kind in requirements(state).items()}
+
+
+def check_command(state, key, command):
+    if not isinstance(command, str) or not command.strip():
+        raise Failure("invalid_local_checks")
+    planned = planned_commands(state).get(key)
+    if planned is not None and command != planned:
+        raise Failure("host_command_mismatch", key)
+
+
+def suite_result(data):
+    """Reconcile a declared collection against disjoint process results."""
+    fields = ("passed", "failed", "skipped", "deselected")
+    if not any(k in data for k in ("parts", "collected", *fields[1:])):
+        return {}
+    collected = data.get("collected")
+    if type(collected) is not int or collected < 0:
+        raise Failure("invalid_collection")
+    parts = data.get("parts", [data])
+    if not isinstance(parts, list) or not parts:
+        raise Failure("invalid_collection")
+    totals = dict.fromkeys(fields, 0)
+    seen = set()
+    records = []
+    for part in parts:
+        if (not isinstance(part, dict) or type(part.get("exit_code")) is not int
+                or not isinstance(part.get("command"), str) or not part["command"].strip()
+                or part["command"] in seen or any(type(part.get(k)) is not int or part[k] < 0 for k in fields)):
+            raise Failure("invalid_collection")
+        seen.add(part["command"])
+        if data["exit_code"] == 0 and (part["exit_code"] != 0 or part["failed"]):
+            raise Failure("local_check_failed")
+        for field in fields:
+            totals[field] += part[field]
+        records.append({k: part[k] for k in ("command", "exit_code", *fields)})
+    if (sum(totals.values()) > collected or (data["exit_code"] == 0 and sum(totals.values()) != collected)
+            or any(k in data and (type(data[k]) is not int or data[k] != totals[k]) for k in fields)):
+        raise Failure("collection_mismatch")
+    if "parts" in data:
+        totals["parts"] = records
+    return dict(totals, collected=collected)
+
+
 def host_progress(state):
     required = requirements(state)
     log = state.get("host_log", {})
@@ -431,6 +512,8 @@ def host_progress(state):
                             passed=last.get("passed"), warnings=warnings, warning_delta=delta,
                             warning_categories=last.get("warning_categories", {}),
                             requires_attention=bool(not passed or flaky or crashed or warnings))
+        if "collected" in last:
+            results[key].update(suite_result(last))
     completed = [key for key, result in results.items() if result["status"] == "passed"
                  and (not current or current["id"] != key)]
     if state["status"] == "review" and "local_verification" in state["report"]:
@@ -452,11 +535,16 @@ def host_check(state, data):
             raise Failure("host_check_active")
         command = data.get("command")
         reason = data.get("retry_reason", "")
-        if not isinstance(command, str) or not command.strip():
-            raise Failure("invalid_local_checks")
+        check_command(state, key, command)
         if not isinstance(reason, str) or (key in log["runs"] and not reason.strip()):
             raise Failure("retry_reason_required")
         log["current"] = dict(id=key, command=command, started_at=provider.utc_now(), retry_reason=reason)
+        if "part_commands" in data:
+            parts = data["part_commands"]
+            if (not isinstance(parts, list) or not parts or any(not isinstance(cmd, str) or not cmd.strip()
+                                                               for cmd in parts) or len(set(parts)) != len(parts)):
+                raise Failure("invalid_collection")
+            log["current"]["part_commands"] = parts
     elif data.get("event") == "finish" and current and current["id"] == key:
         code, summary = data.get("exit_code"), data.get("summary")
         crash = data.get("native_crash", False)
@@ -473,8 +561,14 @@ def host_check(state, data):
         if warnings is None and counts:
             warnings = sum(counts.values())
         crash = crash or (code & 0xffffffff) in (0xc0000005, 0xc0000409, 0xc0000374)
+        suite = suite_result(dict(data, command=current["command"]))
+        planned = current.get("part_commands", [])
+        actual = [part["command"] for part in suite.get("parts", [])]
+        if actual != (planned if code == 0 else planned[:len(actual)]):
+            raise Failure("host_command_mismatch", key)
         log["runs"].setdefault(key, []).append(dict(log.pop("current"), exit_code=code, summary=summary,
-            native_crash=crash, passed=passed, warnings=warnings, warning_categories=counts, finished_at=provider.utc_now()))
+            native_crash=crash, passed=passed, warnings=warnings, warning_categories=counts,
+            finished_at=provider.utc_now()) | suite)
     else:
         raise Failure("invalid_host_event")
     return host_progress(state)
@@ -508,14 +602,20 @@ def local_verification(state, data, changes):
         if check["kind"] != "other" and report[check["kind"]] != "passed":
             raise Failure("invalid_local_checks")
         result = {k: check[k] for k in ("kind", "command", "exit_code", "summary")}
+        result.update(suite_result(check))
         if "id" in check:
             key = check["id"]
             if not isinstance(key, str) or requirements(state).get(key) != check["kind"]:
                 raise Failure("invalid_check_id")
+            check_command(state, key, check["command"])
+            if any(r.get("id") == key for r in results):
+                raise Failure("duplicate_check_id", key)
             if key in log.get("runs", {}):
                 last = log["runs"][key][-1]
-                if any(last[k] != check[k] for k in ("command", "exit_code", "summary")):
+                if (any(last[k] != check[k] for k in ("command", "exit_code", "summary"))
+                        or ("collected" in result and suite_result(last) != suite_result(result))):
                     raise Failure("host_result_mismatch", key)
+                result.update(suite_result(last))
             result["id"] = key
         results.append(result)
     missing = requirements(state)
@@ -530,6 +630,13 @@ def local_verification(state, data, changes):
     if log:
         report["local_verification"].update(host_results=host_progress(state)["results"], runs=log["runs"])
     return report
+
+
+def verification_snapshot(state, report):
+    number = state["stage"] + 1
+    return dict(id=state["id"], stage=number, attempt=state["attempt"], report=report,
+                check_plan=check_plan(state), previous_runs=[
+                    entry for entry in state.get("past_host_logs", []) if entry["stage"] == number])
 
 
 def included(stage):
@@ -557,28 +664,51 @@ def read_checklist(sandbox, state):
     return done, fixed
 
 
+def report_health(state, row, origin, updated):
+    if state["readonly"]:
+        return {}
+    age = None
+    if updated:
+        try:
+            age = max(0, int(time.time() - datetime.fromisoformat(updated).timestamp()))
+        except ValueError:
+            pass
+    elapsed = time.time() - state.get("start", time.time())
+    interval = min(300, max(1, row.get("timeout_s", provider.DEFAULT_TIMEOUT) // 5))
+    missing = origin != state["attempt"]
+    return dict(summary_age_s=age, checkpoint_missing=missing,
+                checkpoint_stale=not missing and age is not None and age >= interval,
+                checkpoint_overdue=missing and elapsed >= min(90, interval))
+
+
 def checkpoint(sandbox, folder, state, row, baseline, current):
     done = state["done"]
     fixed = state.get("fix_done", [])
-    summary = ""
+    previous = state.get("interim_report", {})
+    summary = previous.get("summary", "")
+    invalid = False
     if not state["readonly"]:
-        with ws.child(sandbox, NOTES).open("rb") as stream:
-            raw = stream.read(8193)
-        if len(raw) > 8192 or os.environ[KEY].encode() in raw:
-            return
-        summary = raw.decode("utf-8-sig").strip()
         done, fixed = read_checklist(sandbox, state)
+        try:
+            with ws.child(sandbox, NOTES).open("rb") as stream:
+                raw = stream.read(8193)
+            if len(raw) > 8192 or os.environ[KEY].encode() in raw:
+                raise ValueError
+            summary = raw.decode("utf-8-sig").strip()
+        except (OSError, ValueError, Failure):
+            invalid = True  # Retain the last safe note and still save checklist progress.
     paths = sorted(f for f in baseline.keys() | current.keys()
                    if f not in (PROGRESS, NOTES) and baseline.get(f) != current.get(f))
-    previous = state.get("interim_report", {})
     origin = previous.get("summary_attempt")
     summary_at = previous.get("summary_updated_at")
     if summary != previous.get("summary", ""):
-        origin = state["attempt"]
-        summary_at = provider.utc_now()
+        origin = state["attempt"] if summary else None
+        summary_at = provider.utc_now() if summary else None
+    row.update(report_health(state, row, origin, summary_at), checkpoint_invalid=invalid)
     report = dict(summary_attempt=origin if summary else None, fix_done=fixed, fix_total=len(state.get("findings", [])),
                   summary_updated_at=summary_at, status="interim", stage=state["stage"] + 1, attempt=state["attempt"], stage_attempt=state["stage_attempt"], done=done,
                   summary=summary, changed_paths=paths, check_results=row.get("check_results", []),
+                  activity=live_metrics(row),
                   updated_at=datetime.now(timezone.utc).isoformat())
     if os.environ[KEY] not in json.dumps(report, ensure_ascii=False):
         ws.save(ws.child(folder, f"interim-{state['attempt']}.json"), report)
@@ -587,8 +717,16 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
 
 def live_metrics(row):
     fields = ("launches", "routed_requests", "routed_ok", "provider_confirmations", "provider_seconds",
+              "cli_started", "provider_request_started", "requests_started", "responses_completed",
+              "responses_interrupted", "responses_failed", "confirmed_provider", "confirmation_coverage", "http_status",
+              "last_ok_status", "relay_error", "commands", "successful_commands", "repeated_commands",
+              "max_consecutive_repeats", "possible_command_loop", "summary_age_s", "checkpoint_missing",
+              "checkpoint_stale", "checkpoint_overdue", "checkpoint_invalid", "deadline_at", "soft_limit_at",
               "last_request_at", "last_response_at", "last_cli_event_at", "command_seconds", "timed_commands")
     result = {key: row.get(key) for key in fields}
+    if row.get("deadline_at"):
+        result["remaining_s"] = max(0, int(datetime.fromisoformat(row["deadline_at"]).timestamp() - time.time()))
+        result["soft_limit_reached"] = result["remaining_s"] <= row["reserve_s"]
     result["phase"] = ("command" if row.get("active_commands") else
                        "provider" if row.get("provider_inflight") else row.get("phase", "catalog"))
     return result
@@ -603,6 +741,8 @@ def finish_progress(folder, state, row):
             event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"])
         event.update(live_metrics(row))
         event.update(stage_attempt=state["stage_attempt"], status=state["status"], phase="finished", result=row["result"],
+                     seconds=row.get("seconds"), pending_verify=pending(state), preflight=state.get("preflight"),
+                     sandbox_probe=row.get("sandbox_probe"), done=state["done"], fix_done=state.get("fix_done", []),
                      elapsed_s=int(time.time() - state["start"]), updated_at=provider.utc_now())
         ws.save(path, event)
     except (OSError, Failure, ValueError):
@@ -738,6 +878,15 @@ def execute(root, run, state, action, data, timeout, tools):
     phase = state["status"]
     stage = state["stages"][index]
     scope = [] if state["readonly"] else stage["scope"]
+    if action == "plan-checks":
+        if native or phase != "ready" or state.get("stage_attempt"):
+            raise Failure("invalid_phase", phase)
+        if stage.get("host_commands"):
+            raise Failure("already_planned")
+        check_commands(data, stage.get("required_checks", {}))
+        stages = state["stages"].copy()
+        stages[index] = dict(stage, host_commands=data)
+        return check_plan(update_plan(root, run, state, dict(state, stages=stages)))
     if action == "host-check":
         if native or phase not in ("review", "blocked", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
@@ -745,7 +894,7 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("invalid_host_event")
         if "local_verification" in state["report"]:
             raise Failure("already_verified")
-        if data.get("event") == "start" and ws.changes(folder, scope) != state["changes"]:
+        if (data.get("event") == "start" or data.get("exit_code") == 0) and ws.changes(folder, scope) != state["changes"]:
             raise Failure("review_changed")
         progress = host_check(state, data)
         persist(root, run, state)
@@ -775,6 +924,10 @@ def execute(root, run, state, action, data, timeout, tools):
             report = dict(status="interrupted", done=state["done"], build="unverified", tests="unverified",
                           summary="Сохранённая копия без подтверждённого отчёта. Проверьте все задания вручную.",
                           reason=state.get("interruption", "unknown"))
+        if local:
+            path = ws.child(folder, f"verify-{state['attempt']}.json")
+            report["verify_report"] = path.relative_to(root).as_posix()
+            ws.save(path, verification_snapshot(state, report))
         state.update(status="review", changes=changes, report=report)
         persist(root, run, state)
         return dict(status="review", changes=changes, report=report, pending_verify=pending(state), executor_report=state.get("executor_report"))
@@ -789,8 +942,19 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("review_required")
         if pending(state):
             raise Failure("verify_required", pending(state))
+        receipt = {}
+        if not native:
+            path = state["report"].get("verify_report")
+            if path:
+                try:
+                    saved = json.loads(ws.child(root, path).read_bytes())
+                except (ValueError, OSError):
+                    raise Failure("verification_changed") from None
+                if saved != verification_snapshot(state, state["report"]):
+                    raise Failure("verification_changed")
+            receipt = dict(verify_report=path, transferred_paths=state["changes"]["paths"])
         state.pop("host_log", None)
-        for key in ("host_checks", "preflight", "interim_report"):
+        for key in ("host_checks", "preflight", "interim_report", "sandbox_probe"):
             state.pop(key, None)
         if not native:
             ws.apply(root, folder, scope, state["changes"], included(stage))
@@ -805,7 +969,7 @@ def execute(root, run, state, action, data, timeout, tools):
         state.update(stage=index + 1, status="complete" if index+1 == len(state["stages"]) else "ready",
                      done=[], corrections=0, feedback="", stage_attempt=0)
         persist(root, run, state)
-        return {"status": state["status"]}
+        return {"status": state["status"], **receipt}
     if action == "fix":
         if phase not in ("review", "blocked", "interrupted", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
@@ -855,7 +1019,8 @@ def execute(root, run, state, action, data, timeout, tools):
             try:
                 probe = provider.probe_mxc(state["readonly"], tools, timeout)
             except Failure as exc:
-                row.update(result=exc.code, detail=exc.detail, sandbox_probe="failed",
+                row.update(result=exc.code, detail=exc.detail, sandbox_probe="failed", cli_started=False,
+                           provider_request_started=False,
                            seconds=round(time.monotonic() - started, 3))
                 record(root, row)
                 raise
@@ -871,6 +1036,10 @@ def execute(root, run, state, action, data, timeout, tools):
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
         state.update(status="running", controller_pid=os.getpid())
         state["preflight"] = preflight(stage, tools)
+        state["sandbox_probe"] = probe
+        ws.save(ws.child(folder, f"preflight-{state['attempt']}.json"),
+                dict(attempt=state["attempt"], sandbox_probe=probe, environments=state["preflight"],
+                     check_plan=check_plan(state), done=state["done"], fix_done=state.get("fix_done", [])))
         row["preflight"] = state["preflight"]
         reviewed_before = state.pop("changes", None)
         state.pop("report", None)
@@ -899,11 +1068,12 @@ def execute(root, run, state, action, data, timeout, tools):
             state["status"] = "interrupted"
             state.pop("controller_pid", None)
             state["interruption"] = row["result"]
-            finish_progress(folder, state, row)
             if row["result"] == "outside_scope":
                 row["outside_scope"] = exc.detail
-            if row["result"] == "network" or (row.get("cli_diagnostic") and getattr(exc, "detail", None)):
+            if row["result"] == "network" or ((row.get("cli_diagnostic") or row.get("relay_error"))
+                                              and getattr(exc, "detail", None)):
                 state["interruption_detail"] = row["detail"] = exc.detail
+            finish_progress(folder, state, row)
             persist(root, run, state)
             record(root, row)
             raise
@@ -1030,7 +1200,8 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                 result["stage_attempt"] = state.get("stage_attempt", 0)
                 if requirements(state):
                     result["host_progress"] = host_progress(state)
-                if running:
+                    result["check_plan"] = check_plan(state)
+                if running or (state.get("stage_attempt") and state["status"] != "ready"):
                     folder = ws.child(run, str(state["stage"] + 1))
                     for key, filename in (("progress", "progress.json"),
                                           ("interim_report", f"interim-{state['attempt']}.json")):
@@ -1044,7 +1215,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                     result["fix_total"] = len(state["findings"])
                     result["findings"] = state["findings"]
                     result["fix_done"] = result.get("progress", {}).get("fix_done", state["fix_done"])
-                for key in ("interim_report", "preflight"):
+                for key in ("interim_report", "preflight", "sandbox_probe"):
                     if key in state and not (running and key == "interim_report"):
                         result[key] = state[key]
             if "executor_report" in state:
@@ -1058,7 +1229,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["plan-checks", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
@@ -1078,7 +1249,7 @@ def main():
         if args.independent and args.action != "review":
             raise Failure("review_required")
         if args.independent or args.action in (
-                "init", "report", "parse", "check", "resume", "fix", "host-check", "verify", "record", "experiment"):
+                "init", "report", "parse", "check", "resume", "fix", "plan-checks", "host-check", "verify", "record", "experiment"):
             raw = sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():
                 raise Failure("independent_report_required")

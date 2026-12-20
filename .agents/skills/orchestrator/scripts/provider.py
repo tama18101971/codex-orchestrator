@@ -1,6 +1,6 @@
 """Isolated Codex exec transport for OpenRouter. No SDK or shared Codex session."""
 from contextlib import contextmanager, closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -50,6 +50,8 @@ def network_reason(message):
 
 
 def mxc_reason(message):
+    if re.search(r"app runtime provisioning service is unavailable", message, re.I):
+        return "mxc_provisioning_unavailable"
     if re.search(r"\b0x800706d9\b", message, re.I):
         return "mxc_0x800706d9"
     if re.search(r"open sandbox provisioning service|CodexSandboxService", message, re.I):
@@ -264,7 +266,7 @@ def run_probe(binary, work, home, config, timeout):
     shell = os.path.join(os.environ["SYSTEMROOT"], "System32", "cmd.exe")
     args = [binary, "--no-daemon", "sandbox", "-P", "worker", "-C", str(work),
             *config, "--", shell, "/d", "/c", "echo", marker]
-    detail = dict(source="mxc_probe", partial=False)
+    detail = dict(source="mxc_probe", phase="preflight", partial=False)
     try:
         result = subprocess.run(args, cwd=work, env=isolated_env(home, with_key=False),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
@@ -310,8 +312,28 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+class CommandCounts:
+    def __init__(self):
+        self.seen = set()
+        self.previous = None
+        self.count = self.repeated = self.consecutive = self.longest = 0
+
+    def observe(self, item, stats):
+        command = (item.get("command") or "").strip()
+        self.count += 1
+        self.repeated += int(command in self.seen)
+        if command:
+            self.seen.add(command)
+        self.consecutive = self.consecutive + 1 if command and command == self.previous else 1
+        self.previous = command
+        self.longest = max(self.longest, self.consecutive)
+        stats.update(commands=self.count, repeated_commands=self.repeated,
+                     max_consecutive_repeats=self.longest, possible_command_loop=self.longest >= 5)
+
+
 def collect_events(stream, lines, durations, stats):
     starts = {}
+    counts = CommandCounts()
     elapsed = 0.0
     with stream as source:
         for line in source:
@@ -323,6 +345,8 @@ def collect_events(stream, lines, durations, stats):
                 item = event["item"]
                 if item["type"] != "command_execution":
                     continue
+                if event["type"] == "item.completed":
+                    counts.observe(item, stats)
                 key = item["id"]
                 if event["type"] == "item.started":
                     starts[key] = now
@@ -331,13 +355,15 @@ def collect_events(stream, lines, durations, stats):
                     elapsed += durations[-1]
                     stats.update(command_seconds=round(elapsed, 4), timed_commands=len(durations))
                 stats["active_commands"] = len(starts)
-            except (KeyError, ValueError, TypeError):
+            except (KeyError, ValueError, TypeError, AttributeError):
                 continue
 
 
 def process(args, prompt, work, env, timeout, stats=None):
     with subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=os.name != "nt") as child:
+        if stats is not None:
+            stats["cli_started"] = True
         # Timestamp JSONL on receipt. communicate still drains stderr and enforces the deadline.
         lines, durations = [], []
         reader = threading.Thread(target=collect_events, daemon=True,
@@ -435,7 +461,7 @@ def executable_name(token):
     return PureWindowsPath(token.strip("'\"")).name.lower().removesuffix(".exe")
 
 
-def verification_commands(command):
+def verification_commands(command, shape=None):
     script = command.strip()
     head = COMMAND_HEAD.fullmatch(script)
     shell = executable_name(head["exe"]) if head else ""
@@ -460,8 +486,13 @@ def verification_commands(command):
                         # -Command joins separate literal argv tokens. Reject operators and expansion.
                         script = " ".join(parts)
                     else:
+                        if shape is not None:
+                            shape.update(argc=len(parts), quoting_error=False, powershell=powershell,
+                                         operator=bool(re.search(r"[;|&<>]", script)), expansion="$" in script)
                         return [], "ambiguous_shell_arguments"
                 except ValueError:
+                    if shape is not None:
+                        shape.update(argc=None, quoting_error=True, powershell=powershell)
                     return [], "ambiguous_shell_arguments"
 
     start = 0
@@ -572,7 +603,10 @@ def evidence(item, stats, latest):
             platform_error = stats["tool_error"] = "windows_executable_incompatible"
         elif re.search(r"\bNtCreateDirectoryObject\b[^\r\n]*\b0xC0000022\b", output, re.I):
             platform_error = "windows_msys_access_denied"
-    checks, reason = verification_commands(command)
+    shape = {}
+    checks, reason = verification_commands(command, shape)
+    if shape:
+        stats.setdefault("shell_shapes", []).append(dict(shape, command_index=stats["commands"]))
     if not successful:
         category = platform_error or failure_kind(output, exit_code, checks)
         counts = stats.setdefault("command_failures", {})
@@ -611,11 +645,14 @@ def interrupted_checks(stdout):
     """Keep only completed commands for diagnosis. A timeout cannot confirm a report."""
     stats = dict(commands=0, successful_commands=0, check_results=[], build_evidence=False, test_evidence=False)
     latest = {}
+    counts = CommandCounts()
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
             if event.get("type") == "item.completed":
                 evidence(event["item"], stats, latest)
+                if event["item"]["type"] == "command_execution":
+                    counts.observe(event["item"], stats)
         except (ValueError, KeyError, TypeError, AttributeError):
             continue  # The last event may be truncated.
     return stats
@@ -624,11 +661,13 @@ def interrupted_checks(stdout):
 def interpret(code, stdout, stderr, stats):
     # Raw output may contain source, command output and credentials. Never forward diagnostics.
     stats.pop("command_diagnostics", None)
+    stats.pop("shell_shapes", None)
     stats["command_failures"] = {}
     stats.update(exit_code=code, commands=0, successful_commands=0, check_results=[],
                  build_evidence=False, test_evidence=False)
     latest = {}
     messages = [stderr.decode("utf-8", "replace")]
+    counts = CommandCounts()
     last = completed = None
     failed = ran_tools = False
     for line in stdout.splitlines():
@@ -644,6 +683,8 @@ def interpret(code, stdout, stderr, stats):
             item = event["item"]
             if kind == "item.completed":
                 evidence(item, stats, latest)
+                if item["type"] == "command_execution":
+                    counts.observe(item, stats)
             if item["type"] in ("command_execution", "file_change", "mcp_tool_call"):
                 ran_tools = True
             if item["type"] == "agent_message" and kind == "item.completed":
@@ -674,11 +715,11 @@ def interpret(code, stdout, stderr, stats):
                 delay = str(max(0, int(calendar.timegm(when) - time.time()) + 1))
             except ValueError:
                 pass
-        http = stats.get("http_status")
-        if http is None:
-            found = re.search(r"(?:\bHTTP(?:/\d(?:\.\d)?)?|\bstatus(?: code)?|^)\s*[:=]?\s*([45]\d\d)\b",
-                              message, re.I | re.M)
-            http = int(found[1]) if found else None
+        found = re.search(r"(?:\bHTTP(?:/\d(?:\.\d)?)?|\bstatus(?: code)?|^)\s*[:=]?\s*([45]\d\d)\b",
+                          message, re.I | re.M)
+        http = int(found[1]) if found else None
+        if http is None and (stats.get("http_status") or 0) >= 400:
+            http = stats["http_status"]
         mxc = mxc_reason(message)
         category = classify(str(http)) if not mxc and http and http >= 400 else classify(message)
         # Allow-list summaries only. Neither paths, free text nor response bodies are safe.
@@ -691,7 +732,10 @@ def interpret(code, stdout, stderr, stats):
         detail = dict(source="cli", category=category, http_status=http, reason=reason,
                       message=f"CLI exit {code}: {reason}", exit_code=code, partial=ran_tools or last is not None)
         stats["cli_diagnostic"] = detail
-        stats["http_status"] = http
+        if mxc:
+            detail["phase"] = "cli"
+        if "requests_started" not in stats:
+            stats["http_status"] = http
         if category == "network":
             detail = dict(source="cli", reason=network_reason(message), exit_code=code,
                           partial=ran_tools or last is not None)
@@ -704,7 +748,7 @@ def interpret(code, stdout, stderr, stats):
         raise Failure("secret_in_result")
     try:
         report = extract_report(last)
-        if not isinstance(report, dict) or report["status"] not in ("done", "blocked"):
+        if not isinstance(report, dict) or report["status"] not in ("done", "blocked", "partial"):
             raise ValueError
         if not isinstance(report["summary"], str) or not isinstance(report["done"], list):
             raise ValueError
@@ -736,6 +780,105 @@ def selected_provider(line):
     return None
 
 
+class RelayMetrics:
+    """Finalize even when the CLI exits while an upstream socket is still blocked."""
+    def __init__(self, stats, provider):
+        self.stats = stats
+        self.provider = provider
+        self.lock = threading.Lock()
+        self.active = {}
+        self.closed = False
+        for key in ("requests_started", "routed_requests", "routed_ok", "responses_completed", "responses_failed",
+                    "responses_interrupted", "provider_confirmations"):
+            stats.setdefault(key, 0)
+        stats["provider_request_started"] = bool(stats["requests_started"])
+
+    def start(self):
+        with self.lock:
+            if self.closed:
+                return None
+            row = self.stats
+            row["requests_started"] += 1
+            index = row["requests_started"]
+            self.active[index] = dict(start=time.monotonic(), phase="connect", http_status=None, completed=False)
+            row.update(provider_inflight=True, provider_request_started=True, last_request_at=utc_now(),
+                       http_status=None)
+            return index
+
+    def phase(self, index, phase, status=None):
+        with self.lock:
+            if index not in self.active:
+                return False
+            request = self.active[index]
+            request["phase"] = phase
+            row = self.stats
+            if status is not None:
+                request["http_status"] = row["http_status"] = status
+                row["routed_requests"] += 1
+                if status == 200:
+                    row["routed_ok"] += 1
+                    row["last_ok_status"] = status
+            if phase == "downstream":
+                row["last_response_at"] = utc_now()
+            return True
+
+    def complete(self, index, name):
+        with self.lock:
+            request = self.active.get(index)
+            if request and not request["completed"] and request["http_status"] == 200:
+                request["completed"] = True
+                self.stats["responses_completed"] += 1
+                if name and name == self.provider:
+                    self.stats["provider_confirmations"] += 1
+
+    def finish(self, index, reason=None):
+        with self.lock:
+            request = self.active.pop(index, None)
+            if request is None:
+                return
+            row = self.stats
+            if request["http_status"] not in (None, 200):
+                row["responses_failed"] += 1
+            elif not request["completed"]:
+                row["responses_interrupted"] += 1
+                if not reason and request["http_status"] == 200:
+                    reason = "incomplete_stream"
+            if reason:
+                row["relay_error"] = dict(source="relay", request_index=index, phase=request["phase"],
+                                          http_status=request["http_status"], reason=reason)
+            row["provider_inflight"] = bool(self.active)
+            row["provider_seconds"] = round((row.get("provider_seconds") or 0)
+                                             + time.monotonic() - request["start"], 4)
+
+    def close(self, reason):
+        with self.lock:
+            self.closed = True
+            pending = list(self.active)
+        for index in pending:
+            self.finish(index, reason)
+        row = self.stats
+        row["confirmation_coverage"] = dict(provider=self.provider, confirmed=row["provider_confirmations"],
+                                            http_200=row["routed_ok"], completed=row["responses_completed"])
+
+
+def completed_event(line):
+    if not line.startswith(b"data:") or b"response.completed" not in line:
+        return False
+    try:
+        event = json.loads(line[5:])
+        return event.get("type") == "response.completed" and isinstance(event.get("response"), dict)
+    except (ValueError, AttributeError, RecursionError):
+        return False
+
+
+def worker_reminder(stats, remaining):
+    if remaining <= stats.get("reserve_s", 0):
+        return f"До остановки не более {int(remaining)} с. Заверши работу сейчас по правилам лимита задания."
+    if stats.get("checkpoint_overdue") or stats.get("checkpoint_stale") or stats.get("checkpoint_invalid"):
+        return "Обнови WORKER-REPORT.md и отметки по правилам задания перед следующим шагом."
+    return ""
+
+
 class RoutedResponses(BaseHTTPRequestHandler):
     """One local CLI, one model, one fixed upstream path. No access logs or redirects."""
 
@@ -760,26 +903,30 @@ class RoutedResponses(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         body["provider"] = {"only": [server.endpoint], "order": [server.endpoint], "allow_fallbacks": False}
-        payload = json.dumps(body).encode()
         headers = {"Authorization": "Bearer " + os.environ[KEY], "Content-Type": "application/json",
                    "Accept": "text/event-stream", "X-OpenRouter-Metadata": "enabled"}
         remaining = server.deadline - time.monotonic()
         if remaining <= 0:
             self.send_error(504)
             return
+        reminder = worker_reminder(server.stats, remaining)
+        if reminder and isinstance(body.get("instructions", ""), str):
+            body["instructions"] = body.get("instructions", "") + "\n" + reminder
+        payload = json.dumps(body).encode()
+        metrics = server.metrics
+        index = metrics.start()
+        if index is None:
+            return
         started = False
-        start = time.monotonic()
-        server.stats["provider_inflight"] = True
-        server.stats["last_request_at"] = utc_now()
+        reason = None
         try:
             with closing(upstream(remaining)) as conn:
                 conn.request("POST", "/api/v1/responses", payload, headers)
+                if not metrics.phase(index, "headers"):
+                    return
                 response = conn.getresponse()
-                server.stats["last_response_at"] = utc_now()
-                server.stats["http_status"] = response.status
-                server.stats["routed_requests"] += 1
-                if response.status == 200:
-                    server.stats["routed_ok"] += 1
+                if not metrics.phase(index, "downstream", response.status):
+                    return
                 if 300 <= response.status < 400:
                     self.send_error(400)
                     return
@@ -789,22 +936,28 @@ class RoutedResponses(BaseHTTPRequestHandler):
                         self.send_header(name, value)
                 self.end_headers()
                 started = True
-                while line := response.readline(8 * 1024 * 1024):
-                    server.stats["last_response_at"] = utc_now()
-                    if server.provider_name and (name := selected_provider(line)):
-                        if name != server.provider_name:
+                while metrics.phase(index, "stream") and (line := response.readline(8 * 1024 * 1024)):
+                    if completed_event(line):
+                        name = selected_provider(line)
+                        if name and server.provider_name and name != server.provider_name:
                             server.mismatch = True
+                            reason = "endpoint_mismatch"
                             return
-                        server.stats["provider_confirmations"] += 1
+                        metrics.complete(index, name)
+                    if not metrics.phase(index, "downstream"):
+                        return
                     self.wfile.write(line)
         except (OSError, http.client.HTTPException) as exc:
-            server.network_error = network_reason(str(exc)) or "request_failed"
+            reason = "timeout" if isinstance(exc, TimeoutError) else network_reason(str(exc)) or "request_failed"
+            server.network_error = reason
+            metrics.finish(index, reason)
             if not started:
-                self.send_error(502)
+                try:
+                    self.send_error(502)
+                except OSError:
+                    pass
         finally:
-            server.stats["provider_inflight"] = False
-            server.stats["provider_seconds"] = round((server.stats.get("provider_seconds") or 0)
-                                                      + time.monotonic() - start, 4)
+            metrics.finish(index, reason)
 
 
 @contextmanager
@@ -824,14 +977,17 @@ def route(info, env, stats, deadline):
         server.deadline = deadline
         server.stats = stats
         server.network_error = None
-        stats.setdefault("routed_requests", 0)
-        stats.setdefault("routed_ok", 0)
-        stats.setdefault("provider_confirmations", 0)
+        server.metrics = RelayMetrics(stats, server.provider_name)
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()
+        reason = "cli_exited"
         try:
             yield f"http://127.0.0.1:{server.server_port}/v1", server
+        except Failure as exc:
+            reason = exc.code
+            raise
         finally:
+            server.metrics.close(reason)
             server.shutdown()
             thread.join()
 
@@ -842,7 +998,13 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
     if os.environ[KEY] in prompt:
         raise Failure("secret_in_prompt")
     end = time.monotonic() + timeout
-    stats["timeout_s"] = timeout
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=timeout)
+    reserve = min(300, max(1, timeout // 10))
+    soft = deadline - timedelta(seconds=reserve)
+    stats.update(timeout_s=timeout, reserve_s=reserve, deadline_at=deadline.isoformat(),
+                 soft_limit_at=soft.isoformat(), cli_started=False, provider_request_started=False)
+    prompt += (f"\nЛимит {timeout} с. Проверь часы UTC после каждого пункта и перед долгой операцией. "
+               f"С {soft.isoformat()} заверши работу и верни результат до {deadline.isoformat()}.")
     stats.setdefault("provider_seconds", None)
     info = None
     for attempt in range(3):
@@ -862,6 +1024,7 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                 raise Failure("prompt_too_large")
             stats.pop("cli_diagnostic", None)
             stats.pop("http_status", None)
+            stats.pop("relay_error", None)
             with tempfile.TemporaryDirectory(prefix="worker-config-") as directory, \
                     tempfile.TemporaryDirectory(prefix="worker-tools-") as helper:
                 env = isolated_env(directory)
@@ -871,6 +1034,8 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                                      Path(helper).resolve() if os.name == "nt" and not readonly else None)
                     stats["launches"] += 1
                     stats["phase"] = "cli"
+                    if not relay:
+                        stats["provider_request_started"] = None  # Direct transport is opaque.
                     result = process(args, prompt, work, env, max(0, end - time.monotonic()), stats)
             if relay and relay.mismatch:
                 raise Failure("endpoint_mismatch", endpoint)
@@ -880,20 +1045,17 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                     stats.update(command_seconds=round(sum(durations), 4), timed_commands=len(durations))
                 report = interpret(*result[:3], stats)
             except Failure as exc:
-                if relay and relay.network_error and exc.code in ("overloaded", "network", "cli_error"):
-                    error = Failure("network", dict(source="relay", reason=relay.network_error))
+                if (relay and stats.get("relay_error") and (relay.network_error or
+                        stats["relay_error"]["reason"] == "incomplete_stream")
+                        and exc.code in ("overloaded", "network", "cli_error", "missing_result")):
+                    error = Failure("network", stats["relay_error"])
                     error.partial = getattr(exc, "partial", False) or stats["routed_ok"] > before
                     raise error from None
                 raise
             if relay and stats["routed_ok"] == before:
                 raise Failure("endpoint_unconfirmed", endpoint)
-            if relay and stats["provider_confirmations"] == stats["routed_ok"]:
-                stats["confirmed_provider"] = relay.provider_name
             return report
         except Failure as exc:
-            if (info and info.get("provider_name") and stats.get("routed_ok")
-                    and stats.get("provider_confirmations") == stats["routed_ok"] and exc.code != "endpoint_mismatch"):
-                stats["confirmed_provider"] = info["provider_name"]
             if exc.code in ("timeout", "cancelled"):
                 stats.update(getattr(exc, "metrics", {}))
             if (exc.code not in RETRY or attempt == 2 or getattr(exc, "partial", False)
@@ -909,3 +1071,10 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
             stats["retries"] += 1
             stats["phase"] = "retry_wait"
             time.sleep(delay)
+        finally:
+            if (info and info.get("provider_name") and stats.get("routed_ok")
+                    and stats.get("provider_confirmations") == stats["routed_ok"]
+                    and stats.get("relay_error", {}).get("reason") != "endpoint_mismatch"):
+                stats["confirmed_provider"] = info["provider_name"]
+            else:
+                stats.pop("confirmed_provider", None)

@@ -137,8 +137,13 @@ class Loopback(unittest.TestCase):
                     self.assertEqual(progress["phase"], "finished")
                     self.assertEqual(progress["status"], result["status"])
                     self.assertTrue(progress["last_cli_event_at"])
+                    self.assertTrue(progress["cli_started"])
                     self.assertNotIn(SECRET, str(progress))
                     if pinned:
+                        self.assertTrue(progress["provider_request_started"])
+                        self.assertEqual(progress["requests_started"], 2)
+                        self.assertEqual(progress["responses_completed"], 2)
+                        self.assertEqual(progress["responses_interrupted"], 0)
                         self.assertEqual(progress["provider_confirmations"], 2)
                         self.assertEqual(progress["routed_ok"], 2)
                         self.assertTrue(progress["last_response_at"])

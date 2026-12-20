@@ -64,6 +64,8 @@ class SandboxProbe(unittest.TestCase):
 
     def test_errors_are_classified_and_sanitized(self):
         cases = [
+            (b"app runtime provisioning service is unavailable; refusing helper fallback",
+             "mxc_provisioning_unavailable"),
             (b"CreateProcessSecurityEnvironment failed HRESULT = 0x800706D9", "mxc_0x800706d9"),
             (b"windows sandbox failed: open sandbox provisioning service", "mxc_service_unavailable"),
             (b"MXC launcher: backend_error", "mxc_environment_failed"),
@@ -82,6 +84,7 @@ class SandboxProbe(unittest.TestCase):
                     with self.assertRaisesRegex(p.Failure, "sandbox") as error:
                         p.run_probe("codex", Path.cwd(), Path.cwd(), [], 1)
                     self.assertEqual(error.exception.detail["reason"], reason)
+                    self.assertEqual(error.exception.detail["phase"], "preflight")
                     self.assertNotIn(SECRET, str(error.exception))
                     command.assert_called_once()
 
@@ -344,6 +347,108 @@ class Runtime(unittest.TestCase):
         for path in folder.glob("interim-*.json"):
             self.assertNotIn(SECRET.encode(), path.read_bytes())
 
+    def test_checkpoint_health_and_partial_result(self):
+        self.assertEqual(p.worker_reminder({"reserve_s": 30}, 31), "")
+        self.assertIn("20", p.worker_reminder({"reserve_s": 30, "checkpoint_stale": True}, 20.5))
+        self.assertIn(o.NOTES, p.worker_reminder({"checkpoint_overdue": True}, 200))
+        state = dict(readonly=False, attempt=2, start=0)
+        with patch.object(o.time, "time", return_value=600):
+            old = "1970-01-01T00:01:00+00:00"
+            self.assertTrue(o.report_health(state, {}, 1, old)["checkpoint_overdue"])
+            self.assertTrue(o.report_health(state, {}, 2, old)["checkpoint_stale"])
+            self.assertEqual(o.report_health(state, {}, 2, old)["summary_age_s"], 540)
+            self.assertFalse(o.report_health(state, {}, 2, old)["checkpoint_missing"])
+        self.start()
+        def partial(args, prompt, work, env, timeout, stats):
+            self.assertIn(stats["soft_limit_at"], prompt)
+            self.assertIn(stats["deadline_at"], prompt)
+            self.assertEqual(stats["reserve_s"], 300)
+            self.fake(args, prompt, work, env, timeout)
+            (work / o.NOTES).write_bytes(SECRET.encode())
+            checks = work / o.PROGRESS
+            checks.write_bytes(checks.read_bytes().replace(b"[ ]", b"[x]"))
+            return 0, events(dict(REPORT, status="partial", summary="time limit")), b""
+        with patch.object(p, "process", side_effect=partial):
+            self.assertIn("partial_work", self.call("run")["report"]["issues"])
+        status = self.call("status")
+        self.assertEqual(status["status"], "blocked")
+        self.assertEqual(status["executor_report"]["status"], "partial")
+        self.assertTrue(status["progress"]["checkpoint_missing"])
+        self.assertTrue(status["progress"]["checkpoint_invalid"])
+        self.assertEqual(status["interim_report"]["done"], [1])
+        self.assertEqual(status["interim_report"]["activity"]["commands"], 2)
+        self.assertNotIn(SECRET, str(status))
+        with self.assertRaisesRegex(p.Failure, "review_required"):
+            self.call("accept")
+        self.call("fix", dict(feedback="finish"))
+
+    def test_loop_and_ambiguous_shape_do_not_log_arguments(self):
+        cmd = "pwsh -Command 'python' '-m' 'pytest' '$" + SECRET + "'"
+        stream = events(REPORT, [dict(command=cmd, exit_code=1)] * 5)
+        row = {}
+        p.interpret(0, stream, b"", row)
+        for metrics in (row, p.interrupted_checks(stream)):
+            self.assertEqual(metrics["repeated_commands"], 4)
+            self.assertTrue(metrics["possible_command_loop"])
+            self.assertEqual(metrics["shell_shapes"][0], dict(command_index=1, argc=4, powershell=True,
+                                                             expansion=True, operator=False, quoting_error=False))
+            self.assertNotIn(SECRET, str(metrics))
+
+    def test_preplanned_split_suite_and_receipt(self):
+        checks = {"G.full": "tests"}
+        commands = {"G.full": "pytest -q"}
+        with self.assertRaisesRegex(p.Failure, "invalid_host_commands"):
+            self.start(required_checks=checks, host_commands={})
+        self.start(stages=[dict(tasks=["task"], scope=["src/"], environments={"G": "C:/gui/python.exe"},
+                                required_checks=checks)] * 2)
+        self.call("plan-checks", commands)
+        self.assertEqual(self.call("status")["check_plan"]["G.full"]["command"], "pytest -q")
+        with self.assertRaisesRegex(p.Failure, "already_planned"):
+            self.call("plan-checks", commands)
+        folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
+        def worker(*args):
+            pre = json.loads((folder / "preflight-1.json").read_bytes())
+            self.assertEqual(pre["check_plan"]["G.full"], dict(command="pytest -q", reason="host_only", kind="tests"))
+            self.assertEqual(pre["done"], [])
+            return self.fake(*args)
+        with patch.object(p, "process", side_effect=worker):
+            digest = self.call("run")["changes"]["digest"]
+        common = dict(digest=digest, id="G.full")
+        start = dict(common, event="start", command="pytest -q")
+        end = dict(common, event="finish", exit_code=0, summary="split")
+        with self.assertRaisesRegex(p.Failure, "host_command_mismatch"):
+            self.call("host-check", dict(start, command="pytest -k small"))
+        self.call("host-check", start)
+        self.call("host-check", dict(end, exit_code=-1073741819, summary="Qt crash"))
+        parts = [dict(command="pytest core", passed=970, failed=0, skipped=1, deselected=5, exit_code=0),
+                 dict(command="pytest gui", passed=315, failed=0, skipped=0, deselected=0, exit_code=0)]
+        self.call("host-check", dict(start, retry_reason="Qt isolation",
+                                     part_commands=[part["command"] for part in parts]))
+        for fields, error in [
+                (dict(collected=1292, parts=parts), "collection_mismatch"),
+                (dict(collected=1291, parts=parts[::-1]), "host_command_mismatch"),
+                (dict(collected=1291, parts=[parts[0], parts[0]]), "invalid_collection"),
+                (dict(collected=1291, parts=[parts[0], dict(parts[1], exit_code=1)]), "local_check_failed"),
+                (dict(collected=1291, parts=[parts[0], dict(parts[1], failed=1)]), "local_check_failed")]:
+            with self.assertRaisesRegex(p.Failure, error):
+                self.call("host-check", dict(end, **fields))
+        summary = self.call("host-check", dict(end, collected=1291, parts=parts))["results"]["G.full"]
+        self.assertTrue(summary["flaky"] and summary["native_crash"])
+        self.assertEqual((summary["passed"], summary["skipped"], summary["deselected"]), (1285, 1, 5))
+        verify = dict(digest=digest, reason="G", checks=["recorded"], report=dict(REPORT, build="skipped"))
+        report = self.call("verify", verify)["report"]
+        path = self.root / report["verify_report"]
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["report"], report)
+        self.assertEqual(report["local_verification"]["checks"][0]["parts"], parts)
+        ws.save(path, {})
+        with self.assertRaisesRegex(p.Failure, "verification_changed"):
+            self.call("accept")
+        ws.save(path, saved)
+        receipt = self.call("accept")
+        self.assertEqual(receipt["transferred_paths"], ["src/main.c"])
+        self.assertEqual(receipt["verify_report"], report["verify_report"])
+
     def test_host_history_and_warning_comparison(self):
         self.start(stages=[dict(tasks=["task"], scope=["src/"], required_checks={"G.full": "tests"})] * 2)
         for stage in (1, 2):
@@ -401,6 +506,13 @@ class Runtime(unittest.TestCase):
         state = json.loads((self.root / ws.STATE / "runs" / self.name / "state.json").read_bytes())
         self.assertEqual(state["past_host_logs"][0]["runs"]["K"][0]["exit_code"], 1)
         self.assertNotIn("host_log", state)
+        with patch.object(p, "process", side_effect=self.fake):
+            current = self.call("run")["changes"]["digest"]
+        report = self.call("verify", dict(digest=current, reason="K rerun", report=dict(REPORT, build="skipped"),
+            checks=[dict(id="K", kind="tests", command="pytest", exit_code=0, summary="passed")]))["report"]
+        saved = json.loads((self.root / report["verify_report"]).read_bytes())
+        self.assertEqual(saved["previous_runs"], state["past_host_logs"])
+        self.call("accept")
 
     def test_required_host_checks(self):
         checks = {"G.focus": "tests", "K.lint": "other"}
@@ -615,6 +727,69 @@ class Runtime(unittest.TestCase):
         self.assertEqual([json.loads(r)["endpoint"] for r in journal.splitlines()], [tag] * 3)
         self.assertTrue(all(json.loads(r)["provider_seconds"] >= 0 for r in journal.splitlines()))
         self.assertNotIn(SECRET.encode(), journal)
+
+    def test_relay_failure_does_not_inherit_http_200(self):
+        tag = "crusoe/fp4"
+        self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint={tag} -- work")
+        p.catalog.return_value = dict(INFO, endpoint=tag, provider_name="Crusoe", quantization="fp4")
+        def local(args, prompt, work, env, timeout, stats):
+            base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
+            req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
+                          {"Authorization": "Bearer " + env[p.KEY]})
+            with urlopen(req, timeout=5) as response:
+                response.read()
+            with self.assertRaises(p.HTTPError) as failure:
+                urlopen(req, timeout=5)
+            failure.exception.close()
+            return 1, b"", b"HTTP 502 overloaded"
+        with patch.object(p, "process", side_effect=local) as worker, patch.object(p, "upstream") as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            conn.getresponse.side_effect = [response, OSError(SECRET)]
+            response.status = 200
+            response.getheader.return_value = None
+            metadata = {"endpoints": {"available": [{"selected": True, "provider": "Crusoe"}]}}
+            event = dict(type="response.completed", response=dict(openrouter_metadata=metadata))
+            line = b"data: " + json.dumps(event).encode() + b"\n"
+            response.readline.side_effect = [line, line, b""]
+            with self.assertRaisesRegex(p.Failure, "network"):
+                self.call("run")
+            worker.assert_called_once()
+        row = json.loads((self.root / ws.STATE / "stats/usage.jsonl").read_bytes())
+        self.assertEqual(row["relay_error"], dict(source="relay", request_index=2, phase="headers",
+                                                  http_status=None, reason="request_failed"))
+        self.assertIsNone(row["http_status"])
+        self.assertEqual(row["cli_diagnostic"]["http_status"], 502)
+        self.assertEqual(row["last_ok_status"], 200)
+        self.assertEqual(row["confirmed_provider"], "Crusoe")
+        self.assertEqual((row["requests_started"], row["responses_completed"], row["responses_interrupted"]),
+                         (2, 1, 1))
+        self.assertNotIn(SECRET, str(row))
+
+    def test_timeout_freezes_inflight_sse(self):
+        row = dict(launches=0, retries=0)
+        info = dict(INFO, endpoint="crusoe/fp4", provider_name="Crusoe", quantization="fp4")
+        p.catalog.return_value = info
+        tracker = p.RelayMetrics(row, "Crusoe")
+        with patch.object(p, "RelayMetrics", return_value=tracker):
+            def timeout(*args):
+                for n in range(2):
+                    index = tracker.start()
+                    tracker.phase(index, "stream", 200)
+                    if n == 0:
+                        tracker.complete(index, "Crusoe")
+                        tracker.finish(index)
+                raise p.Failure("timeout")
+            with patch.object(p, "process", side_effect=timeout), self.assertRaisesRegex(p.Failure, "timeout"):
+                p.run(self.root, "work", MODEL, "high", row, lambda: True, endpoint=info["endpoint"])
+        tracker.complete(2, "Crusoe")
+        tracker.finish(2)
+        self.assertNotIn("confirmed_provider", row)
+        self.assertEqual(row["confirmation_coverage"], dict(provider="Crusoe", confirmed=1, http_200=2, completed=1))
+        self.assertEqual(row["relay_error"]["reason"], "timeout")
+        self.assertEqual(row["relay_error"]["phase"], "stream")
+        self.assertEqual(row["responses_interrupted"], 1)
+        self.assertFalse(row["provider_inflight"])
 
     def test_pinned_run_requires_routed_response(self):
         self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 effort=high -- work")
