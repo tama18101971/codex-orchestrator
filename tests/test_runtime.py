@@ -113,7 +113,7 @@ class Runtime(unittest.TestCase):
         setup = self.call("init", data)
         self.name = setup["plan"] or setup["id"]
 
-    def fake(self, args, prompt, work, env, timeout):
+    def fake(self, args, prompt, work, env, timeout, stats=None):
         self.assertNotIn(SECRET, str(args) + prompt)
         self.assertNotIn("TOKEN", env)
         self.assertNotEqual(env["CODEX_HOME"], "wrong")
@@ -181,10 +181,82 @@ class Runtime(unittest.TestCase):
         self.assertFalse(row["test_evidence"])
         self.assertNotIn(SECRET, str(row))
 
+    def test_live_status_and_final_progress(self):
+        self.start(stages=[dict(tasks=["part1"], scope=["src/"])] * 2)
+        folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
+
+        def active(args, prompt, work, env, timeout, stats):
+            self.assertEqual(self.call("status")["status"], "running")
+            with self.assertRaisesRegex(p.Failure, "project_busy"):
+                self.call("run")
+            stats.update(routed_requests=8, routed_ok=7, provider_confirmations=6,
+                         provider_seconds=1.5, provider_inflight=True)
+            self.assertEqual(o.live_metrics(stats)["phase"], "provider")
+            (work / o.NOTES).write_text("first draft", encoding="utf-8")
+            return self.fake(args, prompt, work, env, timeout)
+
+        with patch.object(p, "process", side_effect=active):
+            self.call("run")
+        data = json.loads((folder / "progress.json").read_bytes())
+        self.assertEqual((data["status"], data["phase"]), ("review", "finished"))
+        self.assertEqual(data["provider_confirmations"], 6)
+        self.assertEqual(data["changed_files"], 1)
+        self.assertEqual(data["provider_seconds"], 1.5)
+        self.assertTrue(data["summary_updated_at"])
+        self.assertNotIn("first draft", str(data))
+
+    def test_final_command_time_from_cli_result(self):
+        for durations in ([], [0.2, 0.3]):
+            self.start()
+            def worker(*args):
+                return (*self.fake(*args), durations)
+            with patch.object(p, "process", side_effect=worker):
+                metrics = self.call("run")["metrics"]
+            self.assertEqual(metrics["command_seconds"], sum(durations))
+            self.assertEqual(metrics["timed_commands"], len(durations))
+
+    def test_dead_controller_status(self):
+        self.start()
+        path = self.root / ws.STATE / "runs" / self.name / "state.json"
+        state = json.loads(path.read_bytes())
+        state.update(status="running", controller_pid=123)
+        ws.save(path, state)
+        with patch.object(o, "process_alive", return_value=False):
+            status = self.call("status")
+            self.assertEqual(status["status"], "interrupted")
+            self.assertEqual(status["interruption"], "controller_exited")
+        self.assertEqual(json.loads(path.read_bytes()), state)
+
+    def test_report_clock_tracks_content(self):
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name
+        state = json.loads((folder / "state.json").read_bytes())
+        (self.root / o.PROGRESS).write_text(o.checklist(state), encoding="utf-8")
+        notes = self.root / o.NOTES
+        with patch.object(p, "utc_now", side_effect=["one", "two"]):
+            for text, expected in [("", None), ("hello", "one"), ("hello", "one"), ("new", "two")]:
+                notes.write_text(text, encoding="utf-8")
+                o.checkpoint(self.root, folder, state, {}, {}, {})
+                self.assertEqual(state["interim_report"]["summary_updated_at"], expected)
+
+    def test_live_command_activity(self):
+        item = dict(type="command_execution", id=SECRET)
+        stats = {}
+        def stream():
+            for kind in ("started", "completed"):
+                yield json.dumps(dict(type="item." + kind, item=item)).encode()
+                self.assertTrue(stats["last_cli_event_at"])
+                if kind == "started":
+                    self.assertEqual(o.live_metrics(stats)["phase"], "command")
+        from contextlib import closing
+        p.collect_events(closing(stream()), [], [], stats)
+        self.assertEqual(stats["timed_commands"], 1)
+        self.assertNotIn(SECRET, str(stats))
+
     def test_interim_checkpoint_and_recovery(self):
         self.start()
 
-        def timeout(args, prompt, work, env, timeout):
+        def timeout(args, prompt, work, env, timeout, stats=None):
             self.fake(args, prompt, work, env, timeout)
             self.assertIn(o.NOTES, prompt)
             (work / o.NOTES).write_text("Остался pytest", encoding="utf-8")
@@ -204,7 +276,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.call("review")["report"]["status"], "interrupted")
         self.call("fix", dict(feedback="finish"))
 
-        def finish(args, prompt, work, env, timeout):
+        def finish(args, prompt, work, env, timeout, stats=None):
             self.assertEqual((work / o.NOTES).read_text(encoding="utf-8"), interim["summary"])
             (work / o.NOTES).write_text(SECRET)
             return self.fake(args, prompt, work, env, timeout)
@@ -401,7 +473,7 @@ class Runtime(unittest.TestCase):
                    stages=[dict(tasks=["part1"], scope=["src/"]), dict(tasks=["part2"], scope=["src/"])])
         self.assertIn("endpoint=" + tag, (self.root / self.name).read_text(encoding="utf-8"))
         p.catalog.return_value = dict(INFO, endpoint=tag, provider_name="Crusoe", quantization="fp4")
-        def local(args, prompt, work, env, timeout):
+        def local(args, prompt, work, env, timeout, stats=None):
             self.assertNotEqual(env[p.KEY], SECRET)
             base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
             self.assertTrue(base.startswith("http://127.0.0.1:"))
@@ -446,7 +518,7 @@ class Runtime(unittest.TestCase):
     def test_pinned_route_rejects_mismatched_metadata(self):
         self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 -- work")
         p.catalog.return_value = dict(INFO, endpoint="crusoe/fp4", provider_name="Crusoe", quantization="fp4")
-        def local(args, prompt, work, env, timeout):
+        def local(args, prompt, work, env, timeout, stats=None):
             base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
             req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
                           {"Authorization": "Bearer " + env[p.KEY]})
@@ -704,7 +776,7 @@ class Runtime(unittest.TestCase):
         (self.root / "src/untracked.c").write_bytes(b"other")
         self.start()
 
-        def edit(args, prompt, work, env, timeout):
+        def edit(args, prompt, work, env, timeout, stats=None):
             self.assertFalse((work / ".git").exists())
             self.assertFalse((work / "hidden.txt").exists())
             self.assertEqual((work / "src/main.c").read_bytes(), self.file.read_bytes())
@@ -785,7 +857,7 @@ class Runtime(unittest.TestCase):
         commands = [dict(command=f"& 'C:/{SECRET}/python.exe' -m pytest", exit_code=0,
                          aggregated_output=SECRET)]
         stream = events(REPORT, commands).splitlines()[0] + b'\n{"type":"item.start'
-        def timeout(args, prompt, work, env, remaining):
+        def timeout(args, prompt, work, env, remaining, stats=None):
             return process([sys.executable, "-c",
                             f"import time; print({stream!r}.decode(), flush=True); time.sleep(20)"],
                            "", work, env, 1)
@@ -796,6 +868,8 @@ class Runtime(unittest.TestCase):
         journal = (self.root / ws.STATE / "stats/usage.jsonl").read_bytes()
         self.assertNotIn(SECRET.encode(), journal)
         row = json.loads(journal)
+        final = json.loads((self.root / ws.STATE / "runs" / self.name / "1/progress.json").read_bytes())
+        self.assertEqual((final["status"], final["result"]), ("interrupted", "timeout"))
         self.assertEqual(row["timeout_s"], 3600)
         self.assertEqual(row["commands"], 1)
         self.assertEqual(row["check_results"], [dict(

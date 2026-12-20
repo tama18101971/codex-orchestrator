@@ -133,6 +133,15 @@ class Loopback(unittest.TestCase):
                     result = o.handle(root, "run", run, timeout=90, tools=tools)
                     self.assertEqual(result["metrics"]["sandbox_probe"],
                                      "passed" if os.name == "nt" else "not_applicable")
+                    progress = json.loads((root / ".codex-orchestrator" / "runs" / run / "1/progress.json").read_bytes())
+                    self.assertEqual(progress["phase"], "finished")
+                    self.assertEqual(progress["status"], result["status"])
+                    self.assertTrue(progress["last_cli_event_at"])
+                    self.assertNotIn(SECRET, str(progress))
+                    if pinned:
+                        self.assertEqual(progress["provider_confirmations"], 2)
+                        self.assertEqual(progress["routed_ok"], 2)
+                        self.assertTrue(progress["last_response_at"])
                     self.assertFalse((root / "demo.c").exists())
                     self.assertEqual(len(server.requests), 2)
                     if pinned:

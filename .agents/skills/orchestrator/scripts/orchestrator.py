@@ -1,5 +1,6 @@
 """Local orchestration state. Run with python -I -B orchestrator.py ACTION ..."""
 import argparse
+from contextlib import nullcontext
 import logging
 import subprocess
 from datetime import datetime, timezone
@@ -21,7 +22,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.6.1"
+SKILL_VERSION = "0.7.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -263,7 +264,7 @@ def assignment(state):
               json.dumps(stage["scope"], ensure_ascii=False))
     if state["provider"] == "openrouter" and not state["readonly"]:
         access += (
-            f"\nВ служебном {PROGRESS} отдельно разрешено менять только [ ] на [x] после каждого задания."
+            f"\nВ служебном {PROGRESS} отдельно разрешено менять только [ ] на [x] сразу после каждого выполненного пункта T, не откладывая отметки до конца этапа."
             "\nЗапускай каждую сборку и каждый набор тестов отдельным вызовом инструмента. "
             "В PowerShell задай окружение перед проверкой и заверши вызов самой командой, "
             "например & 'C:/venv/Scripts/python.exe' -B -m pytest -q. Без конвейеров и обработки вывода. "
@@ -448,7 +449,11 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
         done = read_checklist(sandbox, state)
     paths = sorted(f for f in baseline.keys() | current.keys()
                    if f not in (PROGRESS, NOTES) and baseline.get(f) != current.get(f))
-    report = dict(status="interim", stage=state["stage"] + 1, attempt=state["attempt"], done=done,
+    previous = state.get("interim_report", {})
+    summary_at = previous.get("summary_updated_at")
+    if summary != previous.get("summary", ""):
+        summary_at = provider.utc_now()
+    report = dict(summary_updated_at=summary_at, status="interim", stage=state["stage"] + 1, attempt=state["attempt"], done=done,
                   summary=summary, changed_paths=paths, check_results=row.get("check_results", []),
                   updated_at=datetime.now(timezone.utc).isoformat())
     if os.environ[KEY] not in json.dumps(report, ensure_ascii=False):
@@ -456,27 +461,84 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
         state["interim_report"] = report
 
 
+def live_metrics(row):
+    fields = ("launches", "routed_requests", "routed_ok", "provider_confirmations", "provider_seconds",
+              "last_request_at", "last_response_at", "last_cli_event_at", "command_seconds", "timed_commands")
+    result = {key: row.get(key) for key in fields}
+    result["phase"] = ("command" if row.get("active_commands") else
+                       "provider" if row.get("provider_inflight") else row.get("phase", "catalog"))
+    return result
+
+
+def finish_progress(folder, state, row):
+    row["phase"] = "finished"
+    try:
+        path = ws.child(folder, "progress.json")
+        event = json.loads(path.read_bytes()) if path.exists() else {}
+        if event.get("attempt") != state["attempt"]:
+            event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"])
+        event.update(live_metrics(row))
+        event.update(status=state["status"], phase="finished", result=row["result"],
+                     elapsed_s=int(time.time() - state["start"]), updated_at=provider.utc_now())
+        ws.save(path, event)
+    except (OSError, Failure, ValueError):
+        pass  # Progress is advisory. Never mask the actual outcome.
+
+
+def process_alive(pid):
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates a process on Windows.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied is not evidence of death.
+        try:
+            return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) == 258  # WAIT_TIMEOUT
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
     # Publish counts only. Never log command lines, worker output or file contents.
     previous = baseline
     last_change = time.monotonic()
-    while not stop.is_set():
+    while True:
+        final = stop.is_set()
         try:
             current = activity(sandbox)
             if current != previous:
                 previous = current
                 last_change = time.monotonic()
             event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"],
-                         elapsed_s=int(time.time() - state["start"]), launches=row["launches"],
+                         elapsed_s=int(time.time() - state["start"]), status="running", **live_metrics(row),
                          changed_files=sum(baseline.get(f) != current.get(f)
                                            for f in baseline.keys() | current.keys() if f not in (PROGRESS, NOTES)),
                          idle_files_s=int(time.monotonic() - last_change),
                          updated_at=datetime.now(timezone.utc).isoformat())
+            try:
+                checkpoint(sandbox, folder, state, row, baseline, current)
+            except (Failure, OSError, ValueError):
+                pass
+            interim = state.get("interim_report", {})
+            event.update(summary_updated_at=interim.get("summary_updated_at"), done=interim.get("done", state["done"]))
             ws.save(ws.child(folder, "progress.json"), event)
             logging.getLogger("progress").info(json.dumps(event))
-            checkpoint(sandbox, folder, state, row, baseline, current)
         except (Failure, OSError, ValueError):
             pass  # A file may disappear during a check.
+        if final:
+            return
         stop.wait(interval)
 
 
@@ -520,10 +582,6 @@ def external(root, folder, state, row, timeout, tools):
             watcher.join()
             for key, kind in row.get("msys_checks", {}).items():
                 state.setdefault("host_checks", {})[key] = kind
-            try:
-                checkpoint(sandbox, folder, state, row, baseline, activity(sandbox))
-            except (Failure, OSError, ValueError):
-                pass  # Keep the last complete checkpoint even during a partial write.
             done = state["done"]
             if not state["readonly"]:
                 ws.child(sandbox, NOTES).unlink(missing_ok=True)
@@ -649,7 +707,7 @@ def execute(root, run, state, action, data, timeout, tools):
             state["status"] = "delegated"
             persist(root, run, state)
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
-        state["status"] = "interrupted"
+        state.update(status="running", controller_pid=os.getpid())
         state["preflight"] = preflight(stage, tools)
         row["preflight"] = state["preflight"]
         reviewed_before = state.pop("changes", None)
@@ -676,7 +734,10 @@ def execute(root, run, state, action, data, timeout, tools):
                     issues.append("no_correction_activity")
         except BaseException as exc:
             row.update(result=getattr(exc, "code", "interrupted"), seconds=round(time.time()-state["start"], 3))
+            state["status"] = "interrupted"
+            state.pop("controller_pid", None)
             state["interruption"] = row["result"]
+            finish_progress(folder, state, row)
             if row["result"] == "outside_scope":
                 row["outside_scope"] = exc.detail
             if row["result"] == "network" or (row.get("cli_diagnostic") and getattr(exc, "detail", None)):
@@ -684,6 +745,7 @@ def execute(root, run, state, action, data, timeout, tools):
             persist(root, run, state)
             record(root, row)
             raise
+        state.pop("controller_pid", None)
         row["seconds"] = round(time.time() - state["start"], 3)
     else:
         raise Failure("unknown_action")
@@ -700,6 +762,9 @@ def execute(root, run, state, action, data, timeout, tools):
         issues.extend(validate_report(state, report))
     except Failure:
         row["result"] = "invalid_report"
+        if not native:
+            state.update(status="interrupted", interruption="invalid_report")
+            finish_progress(folder, state, row)
         persist(root, run, state)
         record(root, row)
         raise
@@ -715,6 +780,8 @@ def execute(root, run, state, action, data, timeout, tools):
         row["issues"] = issues
     state["report"] = report
     row.update(build=report["build"], tests=report["tests"], result=state["status"])
+    if not native:
+        finish_progress(folder, state, row)
     persist(root, run, state)
     record(root, row)
     return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row,
@@ -732,7 +799,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
         return {"key_usage_usd": provider.key_usage()}
     if action == "check":
         return provider.catalog(data["model"], data.get("effort"), endpoint=data.get("endpoint"))
-    with ws.lock(root):
+    with nullcontext() if action == "status" else ws.lock(root):
         if action in ("record", "experiment"):
             fields = (*METRICS, "id", "stage", "provider", "model", "endpoint", "effort", "role",
                       "task_type", "result", "mode", "revision", "quality", "plus_usage")
@@ -756,10 +823,18 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
         state = json.loads(ws.child(run, "state.json").read_bytes())
         if state["id"] != run.name:
             raise Failure("invalid_run_id")
-        if len(state["stages"]) > 1:
+        running = state["status"] == "running"
+        if len(state["stages"]) > 1 and not (running and action == "status"):
             path = ws.child(root, plan_name(state))
             if path.read_bytes() != markdown(state):
                 raise Failure("plan_changed")
+        if running:
+            if process_alive(state.get("controller_pid")) and (root / (ws.STATE + ".lock")).is_dir():
+                if action != "status":
+                    raise Failure("project_busy")
+            else:
+                state.update(status="interrupted", interruption="controller_exited")
+                state.pop("controller_pid", None)
         if action == "probe":
             if state["provider"] != "openrouter":
                 raise Failure("external_only")
@@ -773,8 +848,18 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             if state["provider"] == "openrouter":
                 result["pending_verify"] = pending(state)
                 result["attempt"] = state["attempt"]
+                if running:
+                    folder = ws.child(run, str(state["stage"] + 1))
+                    for key, filename in (("progress", "progress.json"),
+                                          ("interim_report", f"interim-{state['attempt']}.json")):
+                        try:
+                            snapshot = json.loads(ws.child(folder, filename).read_bytes())
+                            if snapshot.get("attempt") == state["attempt"]:
+                                result[key] = snapshot
+                        except (OSError, ValueError):
+                            pass
                 for key in ("interim_report", "preflight"):
-                    if key in state:
+                    if key in state and not (running and key == "interim_report"):
                         result[key] = state[key]
             if "executor_report" in state:
                 result["executor_report"] = state["executor_report"]

@@ -1,5 +1,6 @@
 """Isolated Codex exec transport for OpenRouter. No SDK or shared Codex session."""
 from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -305,14 +306,20 @@ def arguments(work, info, effort, readonly=False, tools=(), base_url=None, helpe
     return args + worker_config(work, readonly, tools, helper, binary) + ["-"]
 
 
-def collect_events(stream, lines, durations):
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def collect_events(stream, lines, durations, stats):
     starts = {}
-    with stream:
-        for line in stream:
+    elapsed = 0.0
+    with stream as source:
+        for line in source:
             now = time.monotonic()
             lines.append(line)
             try:
                 event = json.loads(line)
+                stats["last_cli_event_at"] = utc_now()
                 item = event["item"]
                 if item["type"] != "command_execution":
                     continue
@@ -321,16 +328,20 @@ def collect_events(stream, lines, durations):
                     starts[key] = now
                 elif event["type"] == "item.completed" and key in starts:
                     durations.append(now - starts.pop(key))
+                    elapsed += durations[-1]
+                    stats.update(command_seconds=round(elapsed, 4), timed_commands=len(durations))
+                stats["active_commands"] = len(starts)
             except (KeyError, ValueError, TypeError):
                 continue
 
 
-def process(args, prompt, work, env, timeout):
+def process(args, prompt, work, env, timeout, stats=None):
     with subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=os.name != "nt") as child:
         # Timestamp JSONL on receipt. communicate still drains stderr and enforces the deadline.
         lines, durations = [], []
-        reader = threading.Thread(target=collect_events, args=(child.stdout, lines, durations), daemon=True)
+        reader = threading.Thread(target=collect_events, daemon=True,
+                                  args=(child.stdout, lines, durations, stats if stats is not None else {}))
         child.stdout = None
         reader.start()
         try:
@@ -724,10 +735,13 @@ class RoutedResponses(BaseHTTPRequestHandler):
             return
         started = False
         start = time.monotonic()
+        server.stats["provider_inflight"] = True
+        server.stats["last_request_at"] = utc_now()
         try:
             with closing(upstream(remaining)) as conn:
                 conn.request("POST", "/api/v1/responses", payload, headers)
                 response = conn.getresponse()
+                server.stats["last_response_at"] = utc_now()
                 server.stats["http_status"] = response.status
                 server.stats["routed_requests"] += 1
                 if response.status == 200:
@@ -742,6 +756,7 @@ class RoutedResponses(BaseHTTPRequestHandler):
                 self.end_headers()
                 started = True
                 while line := response.readline(8 * 1024 * 1024):
+                    server.stats["last_response_at"] = utc_now()
                     if server.provider_name and (name := selected_provider(line)):
                         if name != server.provider_name:
                             server.mismatch = True
@@ -753,6 +768,7 @@ class RoutedResponses(BaseHTTPRequestHandler):
             if not started:
                 self.send_error(502)
         finally:
+            server.stats["provider_inflight"] = False
             server.stats["provider_seconds"] = round((server.stats.get("provider_seconds") or 0)
                                                       + time.monotonic() - start, 4)
 
@@ -820,7 +836,8 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                     args = arguments(work, info, effort, readonly, tools, base_url,
                                      Path(helper).resolve() if os.name == "nt" and not readonly else None)
                     stats["launches"] += 1
-                    result = process(args, prompt, work, env, max(0, end - time.monotonic()))
+                    stats["phase"] = "cli"
+                    result = process(args, prompt, work, env, max(0, end - time.monotonic()), stats)
             if relay and relay.mismatch:
                 raise Failure("endpoint_mismatch", endpoint)
             try:
@@ -856,4 +873,5 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
             if time.monotonic() + delay >= end:
                 raise
             stats["retries"] += 1
+            stats["phase"] = "retry_wait"
             time.sleep(delay)
