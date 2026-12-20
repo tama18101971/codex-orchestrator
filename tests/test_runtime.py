@@ -573,6 +573,125 @@ class Runtime(unittest.TestCase):
         self.assertEqual(saved["previous_runs"], state["past_host_logs"])
         self.call("accept")
 
+    def test_refresh_base_cli_preserves_patch_and_retires_old_checks(self):
+        dependency = self.root / "shared.py"
+        dependency.write_bytes(b"old dependency\n")
+        removed = self.root / "obsolete.py"
+        removed.write_bytes(b"old file\n")
+        added = self.root / "extra.py"
+        stage = dict(scope=["src/"], read_scope=["shared.py", "obsolete.py", "extra.py"],
+                     tasks=["task"], required_checks={"G.full": "tests"})
+        self.start(stages=[stage, stage], command=f"$orchestrator provider=openrouter model={MODEL} effort=high iterations=0 -- work")
+        with patch.object(p, "process", side_effect=self.fake):
+            old = self.call("run")["changes"]
+        common = dict(id="G.full", digest=old["digest"])
+        start = dict(common, event="start", command="pytest")
+        end = dict(common, event="finish", exit_code=0, summary="75 passed")
+        self.call("host-check", start)
+        self.call("host-check", end)
+        diff = self.call("diff")
+        plan = (self.root / self.name).read_bytes()
+        usage = self.root / ws.STATE / "stats/usage.jsonl"
+        journal = usage.read_bytes()
+        dependency.write_bytes(b"new dependency\n")
+        removed.unlink()
+        added.write_bytes(b"new file\n")
+        self.root.joinpath("outside_read_scope").write_bytes(b"independent unshared change\n")
+        paths = ["extra.py", "obsolete.py", "shared.py"]
+        inp = dict(digest=old["digest"], paths=paths, reason="separate dependency update")
+        # Exercise argv and stdin with no provider key.
+        completed = subprocess.run([sys.executable, "-I", "-B", o.__file__, "refresh-base", self.name],
+                                   cwd=self.root, env=ws.git_env(), input=json.dumps(inp).encode(),
+                                   capture_output=True, check=True)
+        refreshed = json.loads(completed.stdout)
+        new = refreshed["changes"]["digest"]
+        self.assertNotEqual(new, old["digest"])
+        self.assertEqual(refreshed["changes"], dict(old, digest=new))
+        self.assertEqual(refreshed["status"], "awaiting_verify")
+        self.assertEqual(refreshed["pending_verify"], {"G.full": "tests"})
+        self.assertEqual(refreshed["base_refresh"]["paths"], paths)
+        self.assertEqual(self.call("diff"), diff)
+        self.assertEqual((self.root / self.name).read_bytes(), plan)
+        self.assertEqual(usage.read_bytes(), journal)
+        status = self.call("status")
+        self.assertEqual((status["attempt"], status["stage_attempt"], status["corrections"]), (1, 1, 0))
+        self.assertEqual(status["host_progress"]["runs"], {})
+        self.assertEqual(status["base_refreshes"], [refreshed["base_refresh"]])
+        folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
+        for side in ("base", "work"):
+            self.assertEqual((folder / side / "shared.py").read_bytes(), dependency.read_bytes())
+            self.assertFalse((folder / side / "obsolete.py").exists())
+            self.assertEqual((folder / side / "extra.py").read_bytes(), added.read_bytes())
+        with self.assertRaisesRegex(p.Failure, "verify_required"):
+            self.call("accept")
+        verify = dict(digest=old["digest"], reason="host", checks=["recorded"], report=dict(REPORT, build="skipped"))
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("verify", verify)
+        with self.assertRaisesRegex(p.Failure, "missing_required_checks"):
+            self.call("verify", dict(verify, digest=new))
+        self.call("host-check", dict(start, digest=new))
+        self.call("host-check", dict(end, digest=new))
+        verified = self.call("verify", dict(verify, digest=new))
+        report = json.loads((self.root / verified["report"]["verify_report"]).read_bytes())
+        self.assertEqual(report["base_refreshes"], [refreshed["base_refresh"]])
+        self.assertEqual(report["previous_runs"][0]["digest"], old["digest"])
+        self.assertEqual(report["previous_runs"][0]["runs"]["G.full"][0]["summary"], "75 passed")
+        self.assertEqual(self.call("accept")["transferred_paths"], ["src/main.c"])
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        self.assertEqual(dependency.read_bytes(), b"new dependency\n")
+
+    def test_refresh_base_refuses_stale_and_conflicting_updates(self):
+        dependency = self.root / "shared.py"
+        dependency.write_bytes(b"old\n")
+        self.start(required_checks={"K": "tests"})
+        with patch.object(p, "process", side_effect=self.fake):
+            old = self.call("run")["changes"]
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        dependency.write_bytes(b"new\n")
+        self.file.write_bytes(b"host edit\n")
+        refresh = dict(digest=old["digest"], paths=["shared.py"], reason="external correction")
+        before = self.call("status")
+        for data, error in [
+                (dict(refresh, digest="stale"), "review_changed"),
+                (dict(refresh, paths=["../shared.py"]), "unsafe_path"),
+                (dict(refresh, paths=["shared.py", "src/main.c"]), "base_refresh_overlap"),
+                (refresh, "base_refresh_paths_mismatch")]:
+            with self.assertRaisesRegex(p.Failure, error):
+                self.call("refresh-base", data)
+            self.assertEqual(self.call("status"), before)
+            self.assertEqual((folder / "base/shared.py").read_bytes(), b"old\n")
+        self.file.write_bytes(b"dirty\n")
+        self.call("host-check", dict(event="start", digest=old["digest"], id="K", command="pytest"))
+        with self.assertRaisesRegex(p.Failure, "host_check_active"):
+            self.call("refresh-base", refresh)
+        self.call("host-check", dict(event="finish", digest=old["digest"], id="K", exit_code=1, summary="failed"))
+        (folder / "work/src/main.c").write_bytes(b"tampered\n")
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("refresh-base", refresh)
+
+    def test_refresh_base_restores_snapshots_if_state_cannot_be_saved(self):
+        dependency = self.root / "shared.py"
+        dependency.write_bytes(b"old\n")
+        self.start(required_checks={"K": "tests"})
+        with patch.object(p, "process", side_effect=self.fake):
+            old = self.call("run")["changes"]
+        dependency.write_bytes(b"new\n")
+        (self.root / "added").mkdir()
+        (self.root / "added/dependency.py").write_bytes(b"added\n")
+        refresh = dict(digest=old["digest"], paths=["added/dependency.py", "shared.py"], reason="separate change")
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        before = self.call("status")
+        with patch.object(ws, "save", side_effect=OSError("test save failure")), self.assertRaises(OSError):
+            self.call("refresh-base", refresh)
+        for side in ("base", "work"):
+            self.assertEqual((folder / side / "shared.py").read_bytes(), b"old\n")
+            self.assertFalse((folder / side / "added").exists())
+        self.assertFalse(list(folder.glob("refresh-base-*")))
+        self.assertEqual(ws.changes(folder, ["src/"]), old)
+        self.assertEqual(self.call("status"), before)
+        refreshed = self.call("refresh-base", refresh)
+        self.assertNotEqual(refreshed["changes"]["digest"], old["digest"])
+
     def test_required_host_checks(self):
         checks = {"G.focus": "tests", "K.lint": "other"}
         self.start(required_checks=checks, environments={"G": "C:/gui/python.exe", "K": "C:/core/python.exe"})

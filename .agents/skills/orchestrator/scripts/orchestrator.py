@@ -22,7 +22,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.10.1"
+SKILL_VERSION = "0.11.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -676,13 +676,59 @@ def local_verification(state, data, changes):
 
 def verification_snapshot(state, report):
     number = state["stage"] + 1
-    return dict(id=state["id"], stage=number, attempt=state["attempt"], report=report,
-                check_plan=check_plan(state), previous_runs=[
-                    entry for entry in state.get("past_host_logs", []) if entry["stage"] == number])
+    snapshot = dict(id=state["id"], stage=number, attempt=state["attempt"], report=report,
+                    check_plan=check_plan(state), previous_runs=[
+                        entry for entry in state.get("past_host_logs", []) if entry["stage"] == number])
+    refreshes = stage_base_refreshes(state)
+    if refreshes:
+        snapshot["base_refreshes"] = refreshes
+    return snapshot
 
 
 def included(stage):
     return stage["scope"] + stage["read_scope"] if "read_scope" in stage else None
+
+
+def stage_base_refreshes(state):
+    return [item for item in state.get("base_refreshes", []) if item["stage"] == state["stage"] + 1]
+
+
+def refresh_base(root, run, folder, state, data):
+    if state["provider"] != "openrouter" or state["status"] != "awaiting_verify":
+        raise Failure("invalid_phase", state["status"])
+    if not isinstance(data, dict) or set(data) != {"digest", "paths", "reason"}:
+        raise Failure("invalid_base_refresh")
+    paths, reason = data["paths"], data["reason"]
+    if (not isinstance(reason, str) or not reason.strip() or not isinstance(paths, list) or not paths
+            or any(not isinstance(name, str) or not name or not ws.eligible(name) for name in paths)
+            or len({os.path.normcase(name) for name in paths}) != len(paths)):
+        raise Failure("invalid_base_refresh")
+    for name in paths:
+        ws.child(root, name)
+    reviewed = state["changes"]
+    if data["digest"] != reviewed["digest"]:
+        raise Failure("review_changed")
+    log = state.get("host_log")
+    if log and log.get("current"):
+        raise Failure("host_check_active")
+    if log and log["digest"] != reviewed["digest"]:
+        raise Failure("review_changed")
+    stage = state["stages"][state["stage"]]
+    with ws.refresh_base(root, folder, [] if state["readonly"] else stage["scope"], reviewed,
+                         sorted(paths), included(stage)) as refreshed:
+        entry = dict(stage=state["stage"] + 1, attempt=state["attempt"], previous_digest=reviewed["digest"],
+                     digest=refreshed["digest"], paths=sorted(paths), reason=reason, timestamp=provider.utc_now())
+        updated = dict(state, changes=refreshed, base_refreshes=state.get("base_refreshes", []) + [entry])
+        if log:
+            updated.pop("host_log")
+            archived = dict(log, stage=entry["stage"], attempt=entry["attempt"])
+            updated["past_host_logs"] = state.get("past_host_logs", []) + [archived]
+        # This operation leaves the rendered plan unchanged.
+        path = ws.child(run, "state.json")
+        if json.loads(path.read_bytes()) != state:
+            raise Failure("state_changed")
+        ws.save(path, updated)
+    return dict(status=updated["status"], changes=refreshed, pending_verify=pending(updated), base_refresh=entry)
 
 
 def activity(sandbox):
@@ -931,6 +977,8 @@ def execute(root, run, state, action, data, timeout, tools):
         stages = state["stages"].copy()
         stages[index] = dict(stage, host_commands=data)
         return check_plan(update_plan(root, run, state, dict(state, stages=stages)))
+    if action == "refresh-base":
+        return refresh_base(root, run, folder, state, data)
     if action == "host-check":
         if native or phase not in ("review", "blocked", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
@@ -1244,6 +1292,9 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             result["skill_version"] = SKILL_VERSION
             if state["provider"] == "openrouter":
                 result["pending_verify"] = pending(state)
+                refreshes = stage_base_refreshes(state)
+                if refreshes:
+                    result["base_refreshes"] = refreshes
                 result["attempt"] = state["attempt"]
                 result["stage_attempt"] = state.get("stage_attempt", 0)
                 if requirements(state):
@@ -1277,7 +1328,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["plan-checks", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["plan-checks", "refresh-base", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
@@ -1297,7 +1348,8 @@ def main():
         if args.independent and args.action != "review":
             raise Failure("review_required")
         if args.independent or args.action in (
-                "init", "report", "parse", "check", "resume", "fix", "plan-checks", "host-check", "verify", "record", "experiment"):
+                "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
+                "verify", "record", "experiment"):
             raw = sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():
                 raise Failure("independent_report_required")

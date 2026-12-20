@@ -154,7 +154,10 @@ def git_diff(folder):
 
 
 def changes(folder, scope):
-    before, after = index(folder / "base"), index(folder / "work")
+    return snapshot_changes(folder, scope, index(folder / "base"), index(folder / "work"))
+
+
+def snapshot_changes(folder, scope, before, after):
     paths = sorted(f for f in before.keys() | after.keys() if before.get(f) != after.get(f))
     outside = [f for f in paths if not matches(f, scope)]
     if outside:
@@ -173,10 +176,81 @@ def transfer(src, dest):
         dest.unlink(missing_ok=True)
 
 
+def project_index(root, include):
+    return {f: fingerprint(root / f) for f in files(root, project=True)
+            if include is None or matches(f, include)}
+
+
 def verify_base(root, base, include=None):
-    if index(base) != {f: fingerprint(root / f) for f in files(root, project=True)
-                       if include is None or matches(f, include)}:
+    if index(base) != project_index(root, include):
         raise Failure("project_changed")
+
+
+@contextmanager
+def refresh_base(root, folder, scope, reviewed, paths, include):
+    base, work = (child(folder, name) for name in ("base", "work"))
+    old_base, old_work = index(base), index(work)
+    if snapshot_changes(folder, scope, old_base, old_work) != reviewed:
+        raise Failure("review_changed")
+    # Check aliases on Windows as well as exact overlaps.
+    staged = {os.path.normcase(name) for name in reviewed["paths"]}
+    overlap = [name for name in paths if os.path.normcase(name) in staged]
+    if overlap:
+        raise Failure("base_refresh_overlap", overlap)
+    project = project_index(root, include)
+    actual = sorted(name for name in old_base.keys() | project.keys() if old_base.get(name) != project.get(name))
+    if actual != paths:
+        raise Failure("base_refresh_paths_mismatch", dict(actual=actual, requested=paths))
+    updated_work = old_work.copy()
+    targets = []
+    for name in paths:
+        if name in project:
+            updated_work[name] = project[name]
+        else:
+            updated_work.pop(name, None)
+        for snapshot in (base, work):
+            target = child(snapshot, name)
+            if target.is_dir():
+                raise Failure("unsafe_path", name)
+            targets.append((name, target, snapshot))
+
+    with tempfile.TemporaryDirectory(prefix="refresh-base-", dir=folder) as directory:
+        backup, incoming = (Path(directory) / name for name in ("before", "after"))
+        copy(base, backup, include=paths)
+        copy(root, incoming, project=True, include=paths)
+        if (index(backup) != {name: old_base[name] for name in paths if name in old_base}
+                or index(incoming) != {name: project[name] for name in paths if name in project}):
+            raise Failure("base_refresh_changed")
+        # Check both snapshots again before writing and keep the prior bytes until the state is saved.
+        if index(base) != old_base or index(work) != old_work:
+            raise Failure("review_changed")
+        written = []
+        created_dirs = set()
+        try:
+            for name, target, snapshot in targets:
+                parent = target.parent
+                while parent != snapshot and not parent.exists():
+                    created_dirs.add(parent)
+                    parent = parent.parent
+                written.append((name, target))
+                transfer(incoming / name, target)
+            before, after = index(base), index(work)
+            if before != project or after != updated_work or project_index(root, include) != project:
+                raise Failure("base_refresh_changed")
+            refreshed = snapshot_changes(folder, scope, before, after)
+            if refreshed != dict(reviewed, digest=refreshed["digest"]):
+                raise Failure("review_changed")
+            yield refreshed
+        except BaseException:
+            for name, target in reversed(written):
+                if fingerprint(target) != old_base.get(name):
+                    transfer(backup / name, target)
+            for directory in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+            raise
 
 
 def apply(root, folder, scope, reviewed, include=None):
