@@ -344,6 +344,64 @@ class Runtime(unittest.TestCase):
         for path in folder.glob("interim-*.json"):
             self.assertNotIn(SECRET.encode(), path.read_bytes())
 
+    def test_host_history_and_warning_comparison(self):
+        self.start(stages=[dict(tasks=["task"], scope=["src/"], required_checks={"G.full": "tests"})] * 2)
+        for stage in (1, 2):
+            def worker(*args):
+                args[2].joinpath("src/main.c").write_text(str(stage))
+                return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+            with patch.object(p, "process", side_effect=worker):
+                result = self.call("run")
+            self.assertEqual(result["status"], "awaiting_verify")
+            status = self.call("status")
+            self.assertEqual((status["attempt"], status["stage_attempt"]), (stage, 1))
+            digest = result["changes"]["digest"]
+            start = dict(event="start", digest=digest, id="G.full", command="pytest")
+            end = dict(event="finish", digest=digest, id="G.full", summary="passed", exit_code=0,
+                       warnings=stage, warning_categories={"Qt": stage})
+            verify = dict(digest=digest, checks=["recorded"], reason="host", report=dict(REPORT, build="skipped"))
+            with self.assertRaisesRegex(p.Failure, "review_changed"):
+                self.call("host-check", dict(start, digest="stale"))
+            self.call("host-check", start)
+            self.assertEqual(self.call("status")["host_progress"]["current"]["command"], "pytest")
+            with self.assertRaisesRegex(p.Failure, "host_check_active"):
+                self.call("verify", verify)
+            if stage == 1:
+                self.call("host-check", dict(end, exit_code=-1073741819, summary="access violation"))
+                with self.assertRaisesRegex(p.Failure, "local_check_failed"):
+                    self.call("verify", verify)
+                with self.assertRaisesRegex(p.Failure, "retry_reason_required"):
+                    self.call("host-check", start)
+                self.call("host-check", dict(start, retry_reason="fresh process"))
+            progress = self.call("host-check", end)
+            self.assertEqual(progress["remaining"], [])
+            self.assertEqual(progress["completed"], ["G.full"])
+            self.assertIn("G.full", self.call("status")["pending_verify"])
+            report = self.call("verify", verify)["report"]["local_verification"]
+            entry = report["host_results"]["G.full"]
+            self.assertTrue(entry["requires_attention"])
+            if stage == 1:
+                self.assertTrue(entry["native_crash"] and entry["flaky"])
+                self.assertEqual(entry["retries"], 1)
+                self.assertEqual(report["runs"]["G.full"][1]["retry_reason"], "fresh process")
+            else:
+                self.assertEqual(entry["warning_delta"], 1)
+            self.call("accept")
+
+    def test_host_failures_survive_fix(self):
+        self.start(required_checks={"K": "tests"})
+        with patch.object(p, "process", side_effect=self.fake):
+            digest = self.call("run")["changes"]["digest"]
+        self.call("host-check", dict(event="start", id="K", digest=digest, command="pytest"))
+        with self.assertRaisesRegex(p.Failure, "invalid_local_checks"):
+            self.call("host-check", dict(event="finish", id="K", digest=digest, exit_code=0,
+                                         summary="invalid", native_crash=True))
+        self.call("host-check", dict(event="finish", id="K", digest=digest, exit_code=1, summary="failed"))
+        self.call("fix", dict(feedback="repair"))
+        state = json.loads((self.root / ws.STATE / "runs" / self.name / "state.json").read_bytes())
+        self.assertEqual(state["past_host_logs"][0]["runs"]["K"][0]["exit_code"], 1)
+        self.assertNotIn("host_log", state)
+
     def test_required_host_checks(self):
         checks = {"G.focus": "tests", "K.lint": "other"}
         self.start(required_checks=checks, environments={"G": "C:/gui/python.exe", "K": "C:/core/python.exe"})
@@ -356,7 +414,7 @@ class Runtime(unittest.TestCase):
 
         with patch.object(p, "process", side_effect=finish):
             initial = self.call("run")
-        self.assertEqual(initial["status"], "review")
+        self.assertEqual(initial["status"], "awaiting_verify")
         with self.assertRaisesRegex(p.Failure, "verify_required"):
             self.call("accept")
         payload = dict(digest=initial["changes"]["digest"], reason="host", report=dict(REPORT, build="skipped"),

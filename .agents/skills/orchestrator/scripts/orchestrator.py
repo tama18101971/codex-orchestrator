@@ -22,7 +22,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.8.0"
+SKILL_VERSION = "0.9.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -127,7 +127,7 @@ def create(data):
     if not isinstance(data.get("readonly", False), bool):
         raise Failure("invalid_readonly")
     return dict(parsed, id=uuid.uuid4().hex[:16], stages=stages, stage=0, status="ready",
-                done=[], corrections=0, feedback="", attempt=0, history=[],
+                done=[], corrections=0, feedback="", stage_attempt=0, attempt=0, history=[],
                 task_type=data.get("task_type", "implementation"), readonly=data.get("readonly", False))
 
 
@@ -297,7 +297,7 @@ def assignment(state):
             "например & 'C:/venv/Scripts/python.exe' -B -m pytest -q. Без конвейеров и обработки вывода. "
             "Для pytest-qt при автозагрузке не добавляй -p pytestqt.plugin повторно. "
             "В summary перечисли команды проверки с результатами в порядке запуска и укажи причины сбоев."
-            " Если обязательная проверка недоступна из-за изоляции, укажи status=blocked, "
+            " Если недоступная проверка не передана хосту, укажи status=blocked, "
             "для этой проверки skipped и опиши ограничение в summary, чтобы её можно было повторить локально."
         )
         access += (
@@ -319,7 +319,7 @@ def assignment(state):
         access += ("\n"
                    f"Обязательные проверки на хосте через verify: {requirements(state)}. "
                    "Не запускай переданные хосту проверки, не подменяй окружения глобальным Python. "
-                   "Для них укажи skipped, перечисли их в summary. Этот порядок приоритетнее текста заданий.")
+                   "Для них укажи skipped, перечисли их в summary. Если остались только эти проверки, укажи status=done. Этот порядок приоритетнее текста заданий.")
     return f"""Выполни этап {state['stage']+1} самостоятельно в текущем рабочем каталоге.
 {access}
 Не запускай Codex, других агентов, оркестратор, операции записи Git, публикацию или прошивку.
@@ -410,6 +410,76 @@ def independent_report(state, data):
         role="orchestrator", timestamp=datetime.now(timezone.utc).isoformat())
 
 
+def host_progress(state):
+    required = requirements(state)
+    log = state.get("host_log", {})
+    current = log.get("current")
+    results = {}
+    previous = {}
+    for stage in state["history"]:
+        previous.update(stage["report"].get("local_verification", {}).get("host_results", {}))
+    for key, runs in log.get("runs", {}).items():
+        last = runs[-1]
+        passed = last["exit_code"] == 0
+        crashed = any(run["native_crash"] for run in runs)
+        flaky = passed and any(run["exit_code"] != 0 for run in runs)
+        warnings = last.get("warnings")
+        prior = previous.get(key, {}).get("warnings")
+        delta = warnings - prior if warnings is not None and prior is not None else None
+        results[key] = dict(status="passed" if passed else "failed", attempts=len(runs),
+                            retries=len(runs)-1, native_crash=crashed, flaky=flaky,
+                            passed=last.get("passed"), warnings=warnings, warning_delta=delta,
+                            warning_categories=last.get("warning_categories", {}),
+                            requires_attention=bool(not passed or flaky or crashed or warnings))
+    completed = [key for key, result in results.items() if result["status"] == "passed"
+                 and (not current or current["id"] != key)]
+    if state["status"] == "review" and "local_verification" in state["report"]:
+        completed = [key for key in required if key not in pending(state)]
+    return dict(current=current, completed=completed, remaining=[k for k in required if k not in completed],
+                results=results, runs=log.get("runs", {}))
+
+
+def host_check(state, data):
+    if not isinstance(data, dict) or data.get("digest") != state["changes"]["digest"]:
+        raise Failure("review_changed")
+    key = data.get("id")
+    if not isinstance(key, str) or key not in requirements(state):
+        raise Failure("invalid_check_id")
+    log = state.setdefault("host_log", dict(digest=data["digest"], runs={}))
+    current = log.get("current")
+    if data.get("event") == "start":
+        if current:
+            raise Failure("host_check_active")
+        command = data.get("command")
+        reason = data.get("retry_reason", "")
+        if not isinstance(command, str) or not command.strip():
+            raise Failure("invalid_local_checks")
+        if not isinstance(reason, str) or (key in log["runs"] and not reason.strip()):
+            raise Failure("retry_reason_required")
+        log["current"] = dict(id=key, command=command, started_at=provider.utc_now(), retry_reason=reason)
+    elif data.get("event") == "finish" and current and current["id"] == key:
+        code, summary = data.get("exit_code"), data.get("summary")
+        crash = data.get("native_crash", False)
+        counts = data.get("warning_categories", {})
+        warnings = data.get("warnings")
+        passed = data.get("passed")
+        if (type(code) is not int or not isinstance(summary, str) or not summary.strip()
+                or (passed is not None and (type(passed) is not int or passed < 0))
+                or type(crash) is not bool or (crash and code == 0)
+                or not isinstance(counts, dict) or any(not k.strip() or type(v) is not int or v < 0
+                                                      for k, v in counts.items())
+                or (warnings is not None and (type(warnings) is not int or warnings < sum(counts.values())))):
+            raise Failure("invalid_local_checks")
+        if warnings is None and counts:
+            warnings = sum(counts.values())
+        crash = crash or (code & 0xffffffff) in (0xc0000005, 0xc0000409, 0xc0000374)
+        log["runs"].setdefault(key, []).append(dict(log.pop("current"), exit_code=code, summary=summary,
+            native_crash=crash, passed=passed, warnings=warnings, warning_categories=counts, finished_at=provider.utc_now()))
+    else:
+        raise Failure("invalid_host_event")
+    return host_progress(state)
+
+
 def local_verification(state, data, changes):
     if not isinstance(data, dict) or data.get("digest") != changes["digest"]:
         raise Failure("review_changed")
@@ -417,6 +487,15 @@ def local_verification(state, data, changes):
     reason, checks = data.get("reason"), data.get("checks")
     if not isinstance(reason, str) or not reason.strip() or not isinstance(checks, list) or not checks:
         raise Failure("invalid_local_checks")
+    log = state.get("host_log", {})
+    if log.get("current"):
+        raise Failure("host_check_active")
+    if log and log["digest"] != changes["digest"]:
+        raise Failure("review_changed")
+    if checks == ["recorded"]:
+        if not log.get("runs"):
+            raise Failure("missing_required_checks", requirements(state))
+        checks = [dict(items[-1], kind=requirements(state)[key]) for key, items in log.get("runs", {}).items()]
     results = []
     for check in checks:
         if (not isinstance(check, dict) or check.get("kind") not in ("build", "tests", "other")
@@ -433,6 +512,10 @@ def local_verification(state, data, changes):
             key = check["id"]
             if not isinstance(key, str) or requirements(state).get(key) != check["kind"]:
                 raise Failure("invalid_check_id")
+            if key in log.get("runs", {}):
+                last = log["runs"][key][-1]
+                if any(last[k] != check[k] for k in ("command", "exit_code", "summary")):
+                    raise Failure("host_result_mismatch", key)
             result["id"] = key
         results.append(result)
     missing = requirements(state)
@@ -444,6 +527,8 @@ def local_verification(state, data, changes):
         if report[kind] == "passed" and not any(check["kind"] == kind for check in results):
             raise Failure("missing_local_check", kind)
     report["local_verification"] = dict(digest=changes["digest"], reason=reason, checks=results)
+    if log:
+        report["local_verification"].update(host_results=host_progress(state)["results"], runs=log["runs"])
     return report
 
 
@@ -492,7 +577,7 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
         origin = state["attempt"]
         summary_at = provider.utc_now()
     report = dict(summary_attempt=origin if summary else None, fix_done=fixed, fix_total=len(state.get("findings", [])),
-                  summary_updated_at=summary_at, status="interim", stage=state["stage"] + 1, attempt=state["attempt"], done=done,
+                  summary_updated_at=summary_at, status="interim", stage=state["stage"] + 1, attempt=state["attempt"], stage_attempt=state["stage_attempt"], done=done,
                   summary=summary, changed_paths=paths, check_results=row.get("check_results", []),
                   updated_at=datetime.now(timezone.utc).isoformat())
     if os.environ[KEY] not in json.dumps(report, ensure_ascii=False):
@@ -517,7 +602,7 @@ def finish_progress(folder, state, row):
         if event.get("attempt") != state["attempt"]:
             event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"])
         event.update(live_metrics(row))
-        event.update(status=state["status"], phase="finished", result=row["result"],
+        event.update(stage_attempt=state["stage_attempt"], status=state["status"], phase="finished", result=row["result"],
                      elapsed_s=int(time.time() - state["start"]), updated_at=provider.utc_now())
         ws.save(path, event)
     except (OSError, Failure, ValueError):
@@ -561,7 +646,7 @@ def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
                 previous = current
                 last_change = time.monotonic()
             event = dict(id=state["id"], stage=state["stage"] + 1, attempt=state["attempt"],
-                         elapsed_s=int(time.time() - state["start"]), status="running", **live_metrics(row),
+                         stage_attempt=state["stage_attempt"], elapsed_s=int(time.time() - state["start"]), status="running", **live_metrics(row),
                          changed_files=sum(baseline.get(f) != current.get(f)
                                            for f in baseline.keys() | current.keys() if f not in (PROGRESS, NOTES)),
                          idle_files_s=int(time.monotonic() - last_change),
@@ -653,9 +738,21 @@ def execute(root, run, state, action, data, timeout, tools):
     phase = state["status"]
     stage = state["stages"][index]
     scope = [] if state["readonly"] else stage["scope"]
+    if action == "host-check":
+        if native or phase not in ("review", "blocked", "awaiting_verify"):
+            raise Failure("invalid_phase", phase)
+        if not isinstance(data, dict):
+            raise Failure("invalid_host_event")
+        if "local_verification" in state["report"]:
+            raise Failure("already_verified")
+        if data.get("event") == "start" and ws.changes(folder, scope) != state["changes"]:
+            raise Failure("review_changed")
+        progress = host_check(state, data)
+        persist(root, run, state)
+        return progress
     if action in ("review", "verify"):
         local = action == "verify"
-        allowed = ("blocked", "review") if local else ("interrupted", "blocked")
+        allowed = ("blocked", "review", "awaiting_verify") if local else ("interrupted", "blocked")
         if native or phase not in allowed:
             raise Failure("invalid_phase", phase)
         if phase == "interrupted" and data is not None:
@@ -686,10 +783,13 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("use_project_git_diff")
         return {"diff": ws.diff(folder).decode("utf-8", "replace")}
     if action == "accept":
+        if phase == "awaiting_verify":
+            raise Failure("verify_required", pending(state))
         if phase != "review":
             raise Failure("review_required")
         if pending(state):
             raise Failure("verify_required", pending(state))
+        state.pop("host_log", None)
         for key in ("host_checks", "preflight", "interim_report"):
             state.pop(key, None)
         if not native:
@@ -703,11 +803,11 @@ def execute(root, run, state, action, data, timeout, tools):
         if "findings" in state:
             state["history"][-1].update(findings=state.pop("findings"), fix_done=state.pop("fix_done"))
         state.update(stage=index + 1, status="complete" if index+1 == len(state["stages"]) else "ready",
-                     done=[], corrections=0, feedback="")
+                     done=[], corrections=0, feedback="", stage_attempt=0)
         persist(root, run, state)
         return {"status": state["status"]}
     if action == "fix":
-        if phase not in ("review", "blocked", "interrupted"):
+        if phase not in ("review", "blocked", "interrupted", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
         if phase == "interrupted" and (native or not (folder / "work").is_dir()):
             raise Failure("no_snapshot")
@@ -727,6 +827,11 @@ def execute(root, run, state, action, data, timeout, tools):
             state.update(findings=items, fix_done=[])
         elif "findings" in data:
             raise Failure("writable_openrouter_required")
+        if "host_log" in state:
+            if state["host_log"].get("current"):
+                raise Failure("host_check_active")
+            state.setdefault("past_host_logs", []).append(dict(state.pop("host_log"), stage=index+1,
+                                                               attempt=state["attempt"]))
         state.update(corrections=state["corrections"] + 1, feedback=data["feedback"], status="ready")
         persist(root, run, state)
         return {"status": "ready"}
@@ -755,7 +860,10 @@ def execute(root, run, state, action, data, timeout, tools):
                 record(root, row)
                 raise
             row["sandbox_probe"] = probe["status"]
-        state.update(attempt=state["attempt"] + 1, start=time.time())
+        state.update(attempt=state["attempt"] + 1, start=time.time(),
+                     stage_attempt=state.get("stage_attempt", state["attempt"] if not index else 0) + 1)
+        if not native:
+            row.update(attempt=state["attempt"], stage_attempt=state["stage_attempt"])
         state.pop("executor_report", None)
         if native:
             state["status"] = "delegated"
@@ -823,6 +931,8 @@ def execute(root, run, state, action, data, timeout, tools):
         record(root, row)
         raise
     state["status"] = "blocked" if issues else "review"
+    if requirements(state) and not issues:
+        state["status"] = "awaiting_verify"
     if not native and any(issue in issues for issue in (
             "no_changes", "no_correction_activity", "unverified_build", "unverified_tests")):
         state["done"] = []
@@ -917,6 +1027,9 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             if state["provider"] == "openrouter":
                 result["pending_verify"] = pending(state)
                 result["attempt"] = state["attempt"]
+                result["stage_attempt"] = state.get("stage_attempt", 0)
+                if requirements(state):
+                    result["host_progress"] = host_progress(state)
                 if running:
                     folder = ws.child(run, str(state["stage"] + 1))
                     for key, filename in (("progress", "progress.json"),
@@ -945,7 +1058,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
@@ -965,7 +1078,7 @@ def main():
         if args.independent and args.action != "review":
             raise Failure("review_required")
         if args.independent or args.action in (
-                "init", "report", "parse", "check", "resume", "fix", "verify", "record", "experiment"):
+                "init", "report", "parse", "check", "resume", "fix", "host-check", "verify", "record", "experiment"):
             raw = sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():
                 raise Failure("independent_report_required")
