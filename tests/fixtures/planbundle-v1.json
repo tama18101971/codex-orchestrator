@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "plan_id": "line-count",
+  "revision": 1,
+  "project_type": "software",
+  "goal": "Print the number of input lines.",
+  "out_of_scope": [
+    "Streaming input from a network."
+  ],
+  "requirements": [
+    {
+      "id": "count",
+      "text": "A CLI prints the newline-delimited line count."
+    },
+    {
+      "id": "empty",
+      "text": "Empty input returns zero."
+    }
+  ],
+  "decisions": [
+    {
+      "id": "stdin",
+      "text": "Read from standard input."
+    }
+  ],
+  "blocking_questions": [],
+  "stages": [
+    {
+      "id": "implement",
+      "title": "Count input lines",
+      "tasks": [
+        "Read standard input and print the line count."
+      ],
+      "depends_on": [],
+      "requirement_ids": [
+        "count"
+      ],
+      "scope": [
+        "src/count.py"
+      ],
+      "criteria": [
+        {
+          "id": "review-count",
+          "type": "review",
+          "evidence": "The reviewer confirms that two sample lines produce 2."
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "title": "Cover empty input",
+      "tasks": [
+        "Add a regression test for empty input."
+      ],
+      "depends_on": [
+        "implement"
+      ],
+      "requirement_ids": [
+        "empty"
+      ],
+      "scope": [
+        "tests/test_count.py"
+      ],
+      "criteria": [
+        {
+          "id": "review-empty",
+          "type": "review",
+          "evidence": "The reviewer confirms that an empty stream produces 0."
+        }
+      ]
+    }
+  ]
+}

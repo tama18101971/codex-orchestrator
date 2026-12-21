@@ -12,7 +12,21 @@ Start a new Codex session in the root of the project where the skill is installe
 | `effort` | For `openai`, defaults to `high` if supported. For `openrouter`, omit it to let the model service choose. Explicit levels are validated. |
 | `iterations` | Number of additional correction attempts allowed after review **per stage**. Defaults to 3; 0 permits only the initial assignment. |
 | `plan` | Defaults to `auto`. When resuming with `plan=<path>`, you may also supply `iterations` and, for OpenRouter, `endpoint`. |
+| `reserve_usd` | Positive per-key reserve in USD. Opt-in for new OpenRouter tasks only. |
+| `budget_interval` | Active budget-check interval, 1–3600 whole seconds (default 60); requires `reserve_usd`. |
 | `--` | Separates parameters from task text, especially when the first word contains `=`. |
+
+## Status and resume without an ID
+
+From a chat opened in the installed project's root, enter `$orchestrator status` to see task names, progress and the next action without contacting a provider. A bare `$orchestrator` never starts a task. Enter `$orchestrator resume` to continue a saved task in that same repository; no remembered ID or original chat is needed.
+
+- One eligible run: continue that run after checking its state and saved work. A [budget pause](openrouter.md#automatic-budget-pause) also requires a fresh key check. Accepted stages are not rerun.
+- Multiple candidates: choose by task name and progress. The most recent one is not selected automatically.
+- Already running: show progress rather than starting a duplicate. No eligible run: report that fact without creating a task or searching neighboring repositories.
+
+The corresponding controller commands are `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py status` and `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py resume`. The first is always read-only; the second is an explicit continuation that can authorize another billed attempt. If the controller returns `selection_required`, wait for the user to select a candidate. If the saved task is `paused_budget`, inspect its reason before resuming.
+
+For example, after a pause the skill might say: “Checkout form is paused. Two of five stages are accepted. Stage three is saved but not accepted. Restore the key allowance, then enter `$orchestrator resume`.” In a Russian conversation the explanation is Russian; the commands are still `status` and `resume`. You can still select a run explicitly by ID via the controller or use the existing `plan=` path.
 
 ## Chat command syntax
 
@@ -49,13 +63,13 @@ A new task without `endpoint` uses normal OpenRouter routing. When you pin a tag
 
 `iterations` sets the total number of **post-review corrections per stage**. The default is 3. Use a nonnegative integer written with ASCII digits `0–9`. At `iterations=0`, the executor may complete its original assignment and fix errors during that run, but there is no additional `fix` run after review. Network retries are counted separately. Acceptance resets the correction counter for the next stage.
 
-Omitting `plan` or passing `plan=auto` starts normal planning for a new task. A short task needs only one stage. A multi-stage task gets a Markdown plan; pass its path to resume. To find a single-stage task, which has no Markdown plan, use its ID with the controller script.
+Omitting `plan` or passing `plan=auto` starts normal planning for a new task. A short task needs only one stage. A multi-stage task gets a Markdown plan; pass its path to resume. Single-stage tasks have no Markdown plan. Use `$orchestrator status` to find them or select one explicitly by its controller ID.
 
 ## From task to acceptance
 
 A short task runs as one stage. For multiple stages, `.codex-orchestrator/plans/<id>.md` records parameters, tasks such as T1 and T2, and checkpoints such as CP1 and CP2. Task numbering restarts at each stage. The executor completes the entire group, fixes build errors as it goes, then stops at the checkpoint. Fixes requested by the orchestrator after review are counted separately.
 
-The temporary OpenRouter checklist is copied into the plan when control returns, including after a graceful cancellation. A native agent returns its checkmarks with its report. The plan reflects `.codex-orchestrator/runs/<id>/state.json`. To resume a multi-stage task you need both files; for OpenRouter, keep the generated snapshots as well. A single-stage task has no Markdown plan: use its ID. Do not edit the checkboxes by hand; a mismatch stops the run. The current stage index in JSON is zero-based.
+The temporary OpenRouter checklist is copied into the plan when control returns, including after a graceful cancellation. A native agent returns its checkmarks with its report. The plan reflects `.codex-orchestrator/runs/<id>/state.json`. To resume a multi-stage task you need both files; for OpenRouter, keep the generated snapshots as well. A single-stage task has no Markdown plan: use `$orchestrator resume` or the explicit controller ID. Do not edit the checkboxes by hand; a mismatch stops the run. The current stage index in JSON is zero-based.
 
 ```text
 $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md
@@ -92,7 +106,7 @@ python -I -B $script --version
 python -I -B $script status 0123456789abcdef
 ```
 
-`parse` checks syntax offline and returns the parsed parameters. Parsing a resume command does not read the plan file. `check` checks the OpenRouter catalog without invoking a model. Pass `model` in JSON and, if needed, `endpoint` and `effort`. Replace the sample ID with the real run ID for actions on existing runs. `status` returns saved settings and progress; `resume` validates and saves explicit changes without starting the executor.
+`parse` checks syntax offline and returns the parsed parameters. Parsing a resume command does not read the plan file. `check` checks the OpenRouter catalog without invoking a model. Pass `model` in JSON and, if needed, `endpoint` and `effort`. Replace the sample ID with the real run ID for actions on existing runs. `status` is read-only. `resume ID` with explicit configuration on stdin updates settings without executing; `resume` or `resume ID` without options can continue one eligible attempt. Do not follow a successful dispatch with an immediate duplicate `run`.
 
 | Script flag | When to use it |
 | --- | --- |

@@ -21,10 +21,15 @@ root=$(cd -P -- "$project" && pwd -P)
 package=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 [[ $root != "$package" && $root != / ]] || die 'select a separate project directory'
 skill=.agents/skills/orchestrator
+balance=.agents/skills/openrouter-key-balance
+planner=.agents/skills/project-planner
 state=.codex-orchestrator
 manifest=$state/manifest
 files=("$skill/SKILL.md" "$skill/agents/openai.yaml" "$skill/references/models.md")
 files+=("$skill/scripts/orchestrator.py" "$skill/scripts/provider.py" "$skill/scripts/workspace.py")
+files+=("$balance/SKILL.md" "$balance/agents/openai.yaml" "$balance/scripts/check_balance.py")
+files+=("$skill/scripts/planbundle.py")
+files+=("$planner/SKILL.md" "$planner/agents/openai.yaml" "$planner/scripts/planner.py")
 begin='<!-- codex-orchestrator:begin -->'
 end='<!-- codex-orchestrator:end -->'
 bom=$'\xef\xbb\xbf'
@@ -103,7 +108,6 @@ check_path "$state/backups" dir
 check_path .codex-orchestrator.lock dir
 check_path "$manifest" file
 check_path AGENTS.md file
-for file in "${files[@]}"; do check_path "$file" file; done
 
 lock= backup= scratch=
 plan=()
@@ -138,9 +142,16 @@ fi
 owned=0
 if [[ -f $root/$manifest ]]; then
     load_text "$root/$manifest"
-    count=${#files[@]}
-    [[ $value != codex-orchestrator/1$'\n'* ]] || count=3
-    pattern=$'^codex-orchestrator/[12]\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n'
+    # Hash order and file count are fixed for each generation.
+    case $value in
+        codex-orchestrator/1$'\n'*) count=3 ;;
+        codex-orchestrator/2$'\n'*) count=6 ;;
+        codex-orchestrator/3$'\n'*) count=9 ;;
+        codex-orchestrator/4$'\n'*) count=10 ;;
+        codex-orchestrator/5$'\n'*) count=13 ;;
+        *) die 'invalid installation manifest' ;;
+    esac
+    pattern=$'^codex-orchestrator/[12345]\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n'
     for ((i=0; i<count; i++)); do pattern+=$'([0-9a-f]{64})\n'; done
     pattern+='$'
     [[ $value =~ $pattern ]] || die 'invalid installation manifest'
@@ -153,11 +164,21 @@ elif [[ $mode == uninstall ]]; then
     printf 'No managed installation found.\n'
     exit
 fi
+checked=${#files[@]}
+[[ $mode != uninstall ]] || checked=$count
+for file in "${files[@]:0:checked}"; do check_path "$file" file; done
+if [[ $mode == install ]] && (( ! owned || count < 9 )); then
+    [[ ! -e $root/$balance ]] || die "unmanaged skill directory already exists: $balance"
+fi
+if [[ $mode == install ]] && (( ! owned || count < 13 )); then
+    [[ ! -e $root/$planner ]] || die "unmanaged skill directory already exists: $planner"
+fi
 read_agents
 if (( owned )); then
     [[ -n $managed && $(printf '%s' "$managed" | digest) == "$block_hash" ]] ||
         die 'the AGENTS.md managed section is missing or edited. Resolve it before proceeding'
     for i in "${!files[@]}"; do
+        (( i < checked )) || break
         file=${files[i]}
         if (( i >= count )); then
             [[ $mode == uninstall || ! -e $root/$file ]] || die "unmanaged file: $file"
@@ -187,7 +208,7 @@ if [[ $mode == install ]]; then
         new_agents=$prefix$new_block$before
         printf 'Install %s in %s\n' "$version" "$root"
     fi
-    new_manifest=$(printf 'codex-orchestrator/2\nversion %s\nagents %s\nblock %s\n' \
+    new_manifest=$(printf 'codex-orchestrator/5\nversion %s\nagents %s\nblock %s\n' \
         "$version" "$agents_origin" "$(printf '%s' "$new_block" | digest)"
         for file in "${files[@]}"; do digest < "$package/$file"; done)
     new_manifest+=$'\n'
@@ -248,7 +269,10 @@ for file in "${plan[@]}"; do
     esac
 done
 if [[ $mode == uninstall ]]; then
-    for dir in "$skill/agents" "$skill/references" "$skill/scripts" "$skill"; do
+    dirs=("$skill/agents" "$skill/references" "$skill/scripts" "$skill")
+    if (( count >= 9 )); then dirs+=("$balance/agents" "$balance/scripts" "$balance"); fi
+    if (( count >= 13 )); then dirs+=("$planner/agents" "$planner/scripts" "$planner"); fi
+    for dir in "${dirs[@]}"; do
         rmdir -- "$root/$dir" 2>/dev/null || true
     done
 fi

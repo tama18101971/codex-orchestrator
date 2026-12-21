@@ -2,6 +2,8 @@
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta, timezone
 import http.client
+import importlib.util
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -359,7 +361,7 @@ def collect_events(stream, lines, durations, stats):
                 continue
 
 
-def process(args, prompt, work, env, timeout, stats=None):
+def process(args, prompt, work, env, timeout, stats=None, *, budget_guard=None):
     with subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=os.name != "nt") as child:
         if stats is not None:
@@ -370,9 +372,7 @@ def process(args, prompt, work, env, timeout, stats=None):
                                   args=(child.stdout, lines, durations, stats if stats is not None else {}))
         child.stdout = None
         reader.start()
-        try:
-            _, stderr = child.communicate(prompt.encode(), timeout=timeout)
-        except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+        def kill_tree():
             if os.name == "nt":
                 try:
                     subprocess.run([os.path.join(os.environ["SYSTEMROOT"], "System32", "taskkill.exe"),
@@ -385,13 +385,44 @@ def process(args, prompt, work, env, timeout, stats=None):
                 except ProcessLookupError:
                     pass
             child.kill()
+
+        # An Exec session has no reliable interactive control channel. On a
+        # pause allow already-running local steps to flush the checkpoint, then
+        # stop the process tree even when CLI stdin/stdout or a model stream stalls.
+        finished = threading.Event()
+        interrupter = None
+        if budget_guard is not None:
+            def cancel_budget():
+                while not finished.is_set():
+                    if budget_guard.paused.wait(.1):
+                        left = max(0, budget_guard.pause_at + budget_guard.grace - time.monotonic())
+                        if not finished.wait(left) and child.poll() is None:
+                            kill_tree()
+                        return
+            interrupter = threading.Thread(target=cancel_budget, daemon=True)
+            interrupter.start()
+        try:
+            _, stderr = child.communicate(prompt.encode(), timeout=timeout)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+            kill_tree()
             child.wait()
             reader.join(5)
             error = Failure("cancelled" if isinstance(exc, KeyboardInterrupt) else "timeout")
+            if budget_guard is not None and budget_guard.detail is not None and not isinstance(exc, KeyboardInterrupt):
+                error = Failure("budget_pause", budget_guard.detail.copy())
             error.metrics = interrupted_checks(b"".join(lines))
             error.metrics.update(command_seconds=round(sum(durations), 4), timed_commands=len(durations))
             raise error from None
+        finally:
+            finished.set()
+            if interrupter:
+                interrupter.join()
         reader.join(5)
+        if budget_guard is not None and budget_guard.detail is not None:
+            error = Failure("budget_pause", budget_guard.detail.copy())
+            error.metrics = interrupted_checks(b"".join(lines))
+            error.metrics.update(command_seconds=round(sum(durations), 4), timed_commands=len(durations))
+            raise error
         if reader.is_alive():
             raise Failure("incomplete_stream")
         return child.returncode, b"".join(lines), stderr, durations
@@ -760,6 +791,167 @@ def interpret(code, stdout, stderr, stats):
     return {k: report.get(k) for k in ("status", "done", "summary", "build", "tests")}
 
 
+# The manual skill and the guard share a host-owned, fixed HTTPS key reader.
+# Never import a module from the project being executed or put its key into the CLI.
+def _key_observation():
+    source = (Path(__file__).resolve().parents[2] / "openrouter-key-balance" /
+              "scripts" / "check_balance.py")
+    try:
+        spec = importlib.util.spec_from_file_location("_orchestrator_key_balance", source)
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        try:
+            return reader.read_balance(), None
+        except reader.BalanceError as exc:
+            code = str(exc)
+            safe = {"missing_key", "invalid_key", "redirect_refused", "access_denied", "rate_limited",
+                    "provider_unavailable", "timeout", "network_error", "invalid_response", "response_too_large"}
+            return None, code if code in safe else "balance_unavailable"
+    except (OSError, ImportError, AttributeError, ValueError):
+        return None, "balance_unavailable"
+
+
+class BudgetGuard:
+    """One external attempt only. Terminal decisions latch; a later resume uses a new guard."""
+    observation_timeout = 12.0
+    retry_wait = 0.25
+    def __init__(self, config, stats=None):
+        if not isinstance(config, dict):
+            raise Failure("invalid_budget")
+        try:
+            raw = config["reserve_usd"]
+            if not isinstance(raw, (str, int, Decimal)) or isinstance(raw, bool):
+                raise ValueError
+            self.reserve = Decimal(raw)
+            if not self.reserve.is_finite() or self.reserve <= 0:
+                raise ValueError
+        except (KeyError, ArithmeticError, ValueError):
+            raise Failure("invalid_budget") from None
+        self.interval = config.get("poll_seconds", 60)
+        self.grace = config.get("grace_seconds", 5)
+        if (type(self.interval) is not int or not 1 <= self.interval <= 3600 or
+                type(self.grace) is not int or not 0 <= self.grace <= 60):
+            raise Failure("invalid_budget")
+        self.stats = stats if stats is not None else {}
+        self.admission = threading.Lock()
+        self.dispatch = threading.Lock()  # terminal latch vs. the actual bounded POST write
+        self.state = threading.Lock()
+        self.done = threading.Event()
+        self.paused = threading.Event()
+        self.pause_at = self.detail = None
+        self.sockets = {}
+
+    def trip(self, reason, remaining=None):
+        # Never wait for balance reads or response streaming to latch a 402.
+        with self.dispatch:
+            if self.detail is None:
+                self.detail = {"reason": reason, "reserve_usd": str(self.reserve),
+                               "remaining_usd": None if remaining is None else str(remaining)}
+                self.pause_at = time.monotonic()
+                self.paused.set()
+                self.stats.update(phase="budget_pause_grace", budget_checkpoint_requested_at=utc_now())
+        return Failure("budget_pause", self.detail.copy())
+
+    def raise_if_paused(self):
+        if self.detail is not None:
+            raise Failure("budget_pause", self.detail.copy())
+
+    def inspect(self, retry):
+        """Caller holds admission. No billed POST while either observation is pending."""
+        for n in range(2 if retry else 1):
+            self.raise_if_paused()
+            if self.done.is_set():
+                raise Failure("cancelled")
+            result = []
+            def read():
+                try:
+                    result.append(_key_observation())
+                except Exception:
+                    result.append((None, "balance_unavailable"))  # no raw exception or key
+            thread = threading.Thread(target=read, daemon=True)
+            thread.start()
+            thread.join(self.observation_timeout)
+            if self.done.is_set():
+                raise Failure("cancelled")
+            self.raise_if_paused()
+            if thread.is_alive() or not result:
+                raise self.trip("observation_timeout")  # late read cannot admit a request
+            balance, error = result[0]
+            if error is None:
+                remaining = balance.limit_remaining
+                if remaining is None or balance.limit is None:
+                    raise self.trip("no_key_limit")
+                if remaining <= self.reserve:
+                    raise self.trip("reserve_reached", remaining)
+                return
+            if (not retry or n or error not in {"rate_limited", "network_error", "provider_unavailable", "timeout"}):
+                raise self.trip(error)
+            if self.done.wait(self.retry_wait):
+                raise Failure("cancelled")
+
+    def check(self, retry=False):
+        with self.admission:
+            self.inspect(retry)
+
+    def send(self, conn, payload, headers, metrics, deadline):
+        # Serialize fresh reads with the start of each billed request. The connection
+        # uses a bounded send timeout; no lock is held while a response is streaming.
+        self.raise_if_paused()
+        if self.done.is_set():
+            raise Failure("cancelled")
+        # A slow DNS/TLS handshake does not send a billed request. Recheck the
+        # key after connecting, before the POST; do not reconnect a cancelled socket.
+        conn.connect()
+        conn.auto_open = False
+        with self.admission:
+            self.inspect(True)
+            # Only a POST already writing can precede a concurrent payment pause.
+            # stop() uses the independent socket lock so it can interrupt that write.
+            with self.dispatch:
+                with self.state:
+                    self.raise_if_paused()
+                    if self.done.is_set() or time.monotonic() >= deadline:
+                        raise Failure("cancelled")
+                    index = metrics.start()
+                    if index is None:
+                        raise Failure("cancelled")
+                    self.sockets[conn] = conn.sock
+                try:
+                    conn.request("POST", "/api/v1/responses", payload, headers)
+                except BaseException:
+                    metrics.finish(index, "request_failed")
+                    self.forget(conn)
+                    raise
+            return index
+
+    def forget(self, conn):
+        with self.state:
+            self.sockets.pop(conn, None)
+
+    def stop(self):
+        self.done.set()
+        with self.state:
+            conns = list(self.sockets.items())
+        for conn, sock in conns:
+            try:
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+                conn.close()
+            except (OSError, AttributeError):
+                pass
+
+    def watch(self):
+        while not self.done.wait(self.interval):
+            try:
+                self.check(retry=True)
+            except Failure:
+                return
+
+
+def check_budget(config):
+    """One non-generating preflight or explicit resume check. No background monitor."""
+    BudgetGuard(config).check()
+
 def upstream(timeout):
     return http.client.HTTPSConnection("openrouter.ai", timeout=timeout)
 
@@ -902,7 +1094,11 @@ class RoutedResponses(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             self.send_error(400)
             return
-        body["provider"] = {"only": [server.endpoint], "order": [server.endpoint], "allow_fallbacks": False}
+        if server.endpoint is not None:
+            body["provider"] = {"only": [server.endpoint], "order": [server.endpoint], "allow_fallbacks": False}
+        else:
+            body.pop("provider", None)  # guarded default routing, not a CLI-selected override
+        guard = server.budget_guard
         headers = {"Authorization": "Bearer " + os.environ[KEY], "Content-Type": "application/json",
                    "Accept": "text/event-stream", "X-OpenRouter-Metadata": "enabled"}
         remaining = server.deadline - time.monotonic()
@@ -914,18 +1110,28 @@ class RoutedResponses(BaseHTTPRequestHandler):
             body["instructions"] = body.get("instructions", "") + "\n" + reminder
         payload = json.dumps(body).encode()
         metrics = server.metrics
-        index = metrics.start()
-        if index is None:
+        index = None if guard else metrics.start()
+        if guard is None and index is None:
             return
+        conn = None
         started = False
         reason = None
         try:
-            with closing(upstream(remaining)) as conn:
-                conn.request("POST", "/api/v1/responses", payload, headers)
+            with closing(upstream(min(remaining, 10) if guard else remaining)) as conn:
+                if guard:
+                    index = guard.send(conn, payload, headers, metrics, server.deadline)
+                    if conn.sock is not None:
+                        conn.sock.settimeout(max(.1, server.deadline - time.monotonic()))
+                else:
+                    conn.request("POST", "/api/v1/responses", payload, headers)
                 if not metrics.phase(index, "headers"):
                     return
                 response = conn.getresponse()
                 if not metrics.phase(index, "downstream", response.status):
+                    return
+                if guard and response.status == 402:
+                    guard.trip("provider_payment_required")
+                    self.send_error(402, "Budget paused")
                     return
                 if 300 <= response.status < 400:
                     self.send_error(400)
@@ -947,6 +1153,10 @@ class RoutedResponses(BaseHTTPRequestHandler):
                     if not metrics.phase(index, "downstream"):
                         return
                     self.wfile.write(line)
+        except Failure as exc:
+            if not started:
+                self.send_error(402 if exc.code == "budget_pause" else 503, "Request not forwarded")
+            return
         except (OSError, http.client.HTTPException) as exc:
             reason = "timeout" if isinstance(exc, TimeoutError) else network_reason(str(exc)) or "request_failed"
             server.network_error = reason
@@ -957,13 +1167,16 @@ class RoutedResponses(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         finally:
-            metrics.finish(index, reason)
+            if guard and conn is not None:
+                guard.forget(conn)
+            if index is not None:
+                metrics.finish(index, reason)
 
 
 @contextmanager
-def route(info, env, stats, deadline):
+def route(info, env, stats, deadline, budget_guard=None):
     # Codex CLI cannot add provider routing to the JSON body itself.
-    if "endpoint" not in info:
+    if "endpoint" not in info and budget_guard is None:
         yield None, None
         return
     with ThreadingHTTPServer(("127.0.0.1", 0), RoutedResponses) as server:
@@ -971,8 +1184,9 @@ def route(info, env, stats, deadline):
         env[KEY] = token
         server.authorization = ("Bearer " + token).encode()
         server.model = info["model"]
-        server.endpoint = info["endpoint"]
-        server.provider_name = info["provider_name"]
+        server.endpoint = info.get("endpoint")
+        server.provider_name = info.get("provider_name")
+        server.budget_guard = budget_guard
         server.mismatch = False
         server.deadline = deadline
         server.stats = stats
@@ -980,6 +1194,10 @@ def route(info, env, stats, deadline):
         server.metrics = RelayMetrics(stats, server.provider_name)
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         thread.start()
+        monitor = None
+        if budget_guard:
+            monitor = threading.Thread(target=budget_guard.watch, daemon=True)
+            monitor.start()
         reason = "cli_exited"
         try:
             yield f"http://127.0.0.1:{server.server_port}/v1", server
@@ -987,13 +1205,19 @@ def route(info, env, stats, deadline):
             reason = exc.code
             raise
         finally:
-            server.metrics.close(reason)
+            if budget_guard:
+                budget_guard.stop()
+                monitor.join()
+            server.metrics.close("budget_pause" if budget_guard and budget_guard.detail else reason)
             server.shutdown()
             thread.join()
 
 
-def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, readonly=False, tools=(), endpoint=None):
+def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, readonly=False, tools=(), endpoint=None,
+        budget=None):
     if not os.environ.get(KEY, "").strip():
+        if budget is not None:
+            raise BudgetGuard(budget, stats).trip("missing_key")
         raise Failure("missing_key")
     if os.environ[KEY] in prompt:
         raise Failure("secret_in_prompt")
@@ -1005,10 +1229,16 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                  soft_limit_at=soft.isoformat(), cli_started=False, provider_request_started=False)
     prompt += (f"\nTime limit: {timeout} seconds. Check UTC time after each item and before any long operation. "
                f"Begin wrapping up at {soft.isoformat()} and return your result before {deadline.isoformat()}.")
+    if budget is not None:
+        prompt += ("\nA host budget guard may stop this attempt. If writable, keep the permitted checklist and "
+                   "WORKER-REPORT.md current as work completes; never defer the checkpoint until another model request.")
     stats.setdefault("provider_seconds", None)
     info = None
     for attempt in range(3):
+        guard = BudgetGuard(budget, stats) if budget is not None else None
         try:
+            if guard:
+                guard.check()
             remaining = end - time.monotonic()
             if remaining <= 0:
                 raise Failure("timeout")
@@ -1027,16 +1257,19 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
             stats.pop("relay_error", None)
             with tempfile.TemporaryDirectory(prefix="worker-config-") as directory, \
                     tempfile.TemporaryDirectory(prefix="worker-tools-") as helper:
-                env = isolated_env(directory)
+                env = isolated_env(directory, with_key=guard is None)
                 before = stats.get("routed_ok", 0)
-                with route(info, env, stats, end) as (base_url, relay):
+                with route(info, env, stats, end, guard) as (base_url, relay):
                     args = arguments(work, info, effort, readonly, tools, base_url,
                                      Path(helper).resolve() if os.name == "nt" and not readonly else None)
                     stats["launches"] += 1
                     stats["phase"] = "cli"
                     if not relay:
                         stats["provider_request_started"] = None  # Direct transport is opaque.
-                    result = process(args, prompt, work, env, max(0, end - time.monotonic()), stats)
+                    result = process(args, prompt, work, env, max(0, end - time.monotonic()), stats,
+                                     **({"budget_guard": guard} if guard else {}))
+            if guard:
+                guard.raise_if_paused()
             if relay and relay.mismatch:
                 raise Failure("endpoint_mismatch", endpoint)
             try:
@@ -1053,9 +1286,12 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
                     raise error from None
                 raise
             if relay and stats["routed_ok"] == before:
-                raise Failure("endpoint_unconfirmed", endpoint)
+                raise Failure("endpoint_unconfirmed" if endpoint else "request_unconfirmed", endpoint)
             return report
         except Failure as exc:
+            if guard and guard.detail is not None and exc.code != "cancelled":
+                stats.update(getattr(exc, "metrics", {}))
+                guard.raise_if_paused()
             if exc.code in ("timeout", "cancelled"):
                 stats.update(getattr(exc, "metrics", {}))
             if (exc.code not in RETRY or attempt == 2 or getattr(exc, "partial", False)

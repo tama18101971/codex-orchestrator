@@ -2,6 +2,13 @@
 
 [Русская версия](docs/ru/CHANGELOG.md)
 
+## Unreleased
+
+- Added the standalone `$openrouter-key-balance` skill to the project installer. It reports the current key’s USD limit and remaining allowance without generating a model response.
+- Added an opt-in OpenRouter key reserve and local `$orchestrator status` / `$orchestrator resume` commands. Guarded runs pause before new paid work when the reserve is reached or the remaining allowance cannot be verified.
+
+- Added PlanBundle v1 preview/import and the `$project-planner` skill for repository-local interviews, review and explicit revision approval. Approving a plan never starts execution.
+
 ## 0.11.1
 
 - Orchestrator instructions, CLI help, built-in messages, and new plans use English. Chat replies follow the conversation language. Command syntax is unchanged, and existing Russian plans remain resumable.
