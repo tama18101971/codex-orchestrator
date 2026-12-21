@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import http.client
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -192,36 +193,48 @@ class BudgetTransport(unittest.TestCase):
             self.assertEqual(row["requests_started"], 1)
 
     def test_active_poll_pauses_and_settles_inflight_request(self):
-        # The poll fires even while the worker is waiting for its already-admitted response.
-        cfg = dict(CFG,poll_seconds=1)
-        guard, env, row = p.BudgetGuard(cfg), {}, {}
+        # Exercise the watcher and POST handler directly. Other cases cover
+        # loopback HTTP; OS networking should not control this test's ordering.
+        guard, env, row = p.BudgetGuard(dict(CFG, poll_seconds=1)), {}, {}
         began, complete = threading.Event(), threading.Event()
         conn = fake_connection()
+
         def response():
             began.set()
-            complete.wait(5)
-            return SimpleNamespace(status=200, getheader=lambda *_:None, readline=lambda *_:b"")
+            self.assertTrue(complete.wait(20), "test never released the upstream response")
+            return SimpleNamespace(status=200, getheader=lambda *_: None, readline=lambda *_: b"")
+
+        def request(server):
+            body = json.dumps({"model": MODEL}).encode()
+            return SimpleNamespace(server=server, connection=Mock(), path="/v1/responses", rfile=BytesIO(body),
+                                   headers={"Authorization": "Bearer " + env[p.KEY], "Content-Length": str(len(body))},
+                                   send_response=Mock(), send_error=Mock(), send_header=Mock(),
+                                   end_headers=Mock(), wfile=BytesIO())
+
         conn.getresponse.side_effect = response
-        client_thread = None
-        try:
-            with patch.dict(os.environ,{p.KEY:KEY}), patch.object(p,"upstream",return_value=conn), \
-                 patch.object(p,"_key_observation",side_effect=lambda:reading("0" if began.is_set() else "9")), \
-                 p.route(dict(model=MODEL),env,row,time.monotonic()+15,guard) as (_,server):
-                client_thread = threading.Thread(target=post,args=(server,env))
-                client_thread.start()
-                self.assertTrue(began.wait(3))
-                self.assertTrue(guard.paused.wait(4))
-                self.assertEqual(guard.detail["reason"],"reserve_reached")
-                self.assertEqual(post(server,env)[0],402)
-                self.assertEqual(conn.request.call_count,1)
+        with patch.dict(os.environ, {p.KEY: KEY}), patch.object(p, "upstream", return_value=conn), \
+                patch.object(p, "_key_observation", side_effect=lambda: reading("0" if began.is_set() else "9")), \
+                p.route(dict(model=MODEL), env, row, time.monotonic() + 30, guard) as (_, server), \
+                ThreadPoolExecutor(1) as pool:
+            first = request(server)
+            client = pool.submit(p.RoutedResponses.do_POST, first)
+            try:
+                if not began.wait(8):
+                    if client.done():
+                        client.result()
+                    self.fail("POST handler did not reach the upstream response")
+                self.assertTrue(guard.paused.wait(8))
+                self.assertEqual(guard.detail["reason"], "reserve_reached")
+                later = request(server)
+                p.RoutedResponses.do_POST(later)
+                later.send_error.assert_called_once_with(402, "Request not forwarded")
+                conn.request.assert_called_once()
+            finally:
                 complete.set()
-                client_thread.join(3)
-            self.assertEqual(row["requests_started"],1)
-            self.assertEqual(row["responses_interrupted"],1)
-        finally:
-            complete.set()
-            if client_thread:
-                client_thread.join(5)
+            client.result(timeout=5)
+            first.send_response.assert_called_once_with(200)
+        self.assertEqual(row["requests_started"], 1)
+        self.assertEqual(row["responses_interrupted"], 1)
 
     def test_real_sleeping_child_cancelled_with_checkpoint_grace(self):
         row = {}
