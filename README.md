@@ -1,8 +1,10 @@
-# Codex Orchestrator 0.11.1
+# Codex Orchestrator 0.12.0
 
 [Русская версия](docs/ru/README.md)
 
-Codex Orchestrator is a project-local skill for Codex Desktop. The primary model plans the stages, assigns one executor at a time, and independently reviews its work. A built-in Codex subagent edits the project itself: its changes are already in the working tree when review starts. An OpenRouter executor edits a separate copy. Only accepted changes in allowed paths are applied to the project.
+Codex Orchestrator installs three skills in your project for Codex Desktop: use `$project-planner` to turn an idea into a specification, `$orchestrator` to execute and review staged work, and `$openrouter-key-balance` to check a key’s remaining allowance. Run them in the target repository; other repositories keep their own plans and checkpoints.
+
+When you invoke `$orchestrator`, the primary model plans the stages, assigns one executor at a time, and independently reviews its work. A built-in Codex subagent edits the project itself: its changes are already in the working tree when review starts. An OpenRouter executor edits a separate copy. Only accepted changes in allowed paths are applied to the project.
 
 For multi-stage tasks, you can [resume a saved plan](docs/usage.md#from-task-to-acceptance). If you need to change the host project before accepting an OpenRouter result, see [Refreshing the base before verification](docs/usage.md#refreshing-the-base-before-verification).
 
@@ -13,6 +15,9 @@ For an idea that needs design decisions, start with [`$project-planner`](docs/pr
 ## Examples
 
 ```text
+$project-planner
+$openrouter-key-balance
+$orchestrator status
 $orchestrator luna Explain how this project works
 $orchestrator provider=openai model=sol effort=high iterations=2 -- Implement UART
 $orchestrator provider=openrouter model=mistralai/mistral-5-flash effort=high -- Add an overflow test

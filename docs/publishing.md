@@ -2,19 +2,24 @@
 
 [Русская версия](ru/publishing.md)
 
-The current version is `0.11.1`. When releasing, update `VERSION` for the installers and `SKILL_VERSION` in `orchestrator.py` for the log. After changing the package, rebuild `INSTALL_PROMPT.md` with `python tests/build_install_prompt.py` and run the checks. GitHub Actions checks formats, verifies that the prompt matches the distribution, and runs installer lifecycle and runtime tests without network calls. Tests require Python 3.11+ and PyYAML. The installers do not require Python.
+Current version: `0.12.0`. Set `VERSION` (installers) and `SKILL_VERSION` in `.agents/skills/orchestrator/scripts/orchestrator.py` (run logs) to the same value. Update the version in both READMEs and both publishing guides, and add matching English and Russian changelog entries. Regenerate **both** standalone installation prompts with `python -B tests/build_install_prompt.py` after the final package edits. The tests require Python 3.11+ and PyYAML. The installers do not require Python.
 
 ## Local pre-release checks
 
 On Windows with Windows PowerShell and PowerShell 7, run these from the repository root:
 
 ```powershell
-python tests/test_runtime.py
-python tests/test_installers.py --shell powershell.exe --other-shell pwsh
-python tests/build_install_prompt.py --check
+python -B tests/test_runtime.py
+python -B tests/test_openrouter_key_balance.py
+python -B tests/test_budget_provider.py
+python -B tests/test_budget_runs.py
+python -B tests/test_planbundle.py
+python -B tests/test_project_planner.py
+python -B tests/test_installers.py --shell powershell.exe --other-shell pwsh
+python -B tests/build_install_prompt.py --check
 ```
 
-The first command tests the protocol and state transitions without a real provider; the second installs and removes the skill in temporary projects; the third compares the embedded package against current source files without regenerating it. Check each command's exit code. The [CI workflow](../.github/workflows/test.yml) lists the platform matrix, including the Unix installers. Passing local checks does not confirm access to a particular model or create a release.
+The runtime and skill tests use fixtures or local stubs, not paid providers. The installer tests use temporary projects; the prompt check compares both embedded packages with the current source without rewriting them. Check each exit code. The [CI workflow](../.github/workflows/test.yml) runs this suite on Windows, Linux and macOS. Before tagging a release, verify CI for the exact revision to be tagged and report native Codex pilot results separately. A green matrix does not confirm access to a model.
 
 ## Documentation checklist
 
