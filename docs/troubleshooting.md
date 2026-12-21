@@ -1,13 +1,15 @@
-# Типичные проблемы
+# Troubleshooting
 
-| Симптом | Действие |
+[Русская версия](ru/troubleshooting.md)
+
+| Symptom | What to do |
 | --- | --- |
-| Команда по имени не работает | Начните новую сессию в корне цели. Проверьте наличие `.agents/skills/orchestrator/SKILL.md` и резервного правила в действующих инструкциях. `AGENTS.override.md` имеет приоритет. |
-| Skill отсутствует в начальном списке | Проверьте текстовый вызов через `AGENTS.md` или явный селектор Skills. Клиент может скрывать Skills с отключённой неявной активацией. |
-| Клиент отвергает модель или reasoning | Сверьте доступность и уровни в текущей среде. Явно укажите другой доступный ID и уровень. Устаревший псевдоним не переопределяется автоматически. |
-| Динамический запуск недоступен | Проверьте поддержку встроенных субагентов вашим клиентом. Если у вас уже есть локальная роль с нужной парой модели и reasoning, сообщите её имя оркестратору. |
-| Скрипт видит чужой Skill или повреждённые маркеры | Сохраните копию конфликтующих файлов. Сверьте их с дистрибутивом и примените ручную миграцию либо восстановите блок по предыдущей копии. |
-| Изменён установленный файл | Сохраните пользовательскую версию отдельно. Для автоматического удаления или обновления вручную верните прежние байты, соответствующие хешу в манифесте. Если это невозможно, удалите вручную только подтверждённые файлы и секцию. |
-| Остался каталог блокировки | Проверьте, что ни установщик, ни удаление, ни управляющий процесс оркестратора уже не работают в этом проекте. Для известного запуска сверьте `status ID` и процессы ОС; сам `status` блокировку не снимает. Не удаляйте её у работающего процесса. Сверьте файлы и манифест с последней резервной копией. Затем удалите пустой каталог блокировки и повторите предварительный просмотр. |
+| Calling the skill by name does not work | Start a new session at the target project root. Confirm that `.agents/skills/orchestrator/SKILL.md` exists and that the active instructions contain the fallback rule. `AGENTS.override.md` takes precedence. |
+| The skill is missing from the initial list | Try the text invocation via `AGENTS.md` or the explicit skills selector. The client may hide skills for which implicit invocation is disabled. |
+| The client rejects the model or reasoning level | Check which models and efforts the current environment makes available. Specify another available ID and effort explicitly. Obsolete aliases are not automatically remapped. |
+| Dynamic spawning is unavailable | Check that your client supports built-in subagents. If a local role is already configured for the requested model and effort, give the orchestrator its name. |
+| The installer finds an unmanaged skill or damaged markers | Back up the conflicting files and compare them with the distribution. Migrate manually or restore the managed block from a prior backup. |
+| An installed file has been edited | Save your version separately. To update or uninstall automatically, first restore the previous bytes matching the manifest hash. If you cannot, remove only the files and section you have positively identified, by hand. |
+| The lock directory was left behind | First confirm that no installer, uninstaller, or orchestrator control process is running in this project. For a known run, check `status ID` and the OS process list; `status` does not release the lock. Never remove a running process's lock. Compare the files and manifest with the latest backup. Only then remove the empty lock directory and repeat the dry run. |
 
-В Windows следуйте действующей политике выполнения PowerShell. Если политика организации блокирует запуск локальных скриптов, воспользуйтесь ручной установкой. [Установка и ручная миграция](installation.md)
+On Windows, follow the applicable PowerShell execution policy. If your organization's policy prevents running local scripts, use [manual installation](installation.md).

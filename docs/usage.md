@@ -1,59 +1,61 @@
-# Команды и продолжение работы
+# Commands and resuming work
 
-Сообщение начинается отдельным токеном `$orchestrator`. Цитаты, обсуждение и изменение скилла не запускают его. Начните новую сессию в корне установленного проекта.
+[Русская версия](ru/usage.md)
 
-| Параметр | Правило |
+Start a new Codex session in the root of the project where the skill is installed. To invoke it, start your message with the separate token `$orchestrator`. Quoting the token, discussing the skill or asking to modify it does not start a run. Use the English command syntax regardless of the language of your request; the orchestrator replies in the language you use.
+
+| Parameter | Rule |
 | --- | --- |
-| provider | openai по умолчанию или openrouter |
-| endpoint | Только для openrouter. Один точный [тег маршрута](openrouter.md#выбор-endpoint) модели. При продолжении можно указать новый тег или сохранить прежний, опустив параметр |
-| model | Одна позиционная модель или model=ID. Для OpenRouter нужен полный ID |
-| effort | Для openai по умолчанию high, если доступен. Для openrouter отсутствие параметра передаёт выбор модели. Явный уровень проверяется |
-| iterations | Число дополнительных исправлений после ревью каждого этапа, по умолчанию 3. При 0 разрешено только исходное задание |
-| plan | auto по умолчанию. При продолжении с plan=путь разрешены iterations и для OpenRouter также endpoint |
-| -- | Отделяет параметры от задачи, особенно если первое слово содержит = |
+| `provider` | `openai` (default) or `openrouter`. |
+| `endpoint` | OpenRouter only. One exact [route tag](openrouter.md#choosing-an-endpoint) for the model. When resuming, specify a new tag or omit this parameter to keep the current route. |
+| `model` | One positional model or `model=ID`. OpenRouter requires a full ID. |
+| `effort` | For `openai`, defaults to `high` if supported. For `openrouter`, omit it to let the model service choose. Explicit levels are validated. |
+| `iterations` | Number of additional correction attempts allowed after review **per stage**. Defaults to 3; 0 permits only the initial assignment. |
+| `plan` | Defaults to `auto`. When resuming with `plan=<path>`, you may also supply `iterations` and, for OpenRouter, `endpoint`. |
+| `--` | Separates parameters from task text, especially when the first word contains `=`. |
 
-## Синтаксис команды в чате
+## Chat command syntax
 
-Для нового задания используйте `$orchestrator [параметры] -- текст задания`. Для продолжения используйте `$orchestrator plan=<путь> [endpoint=<тег>] [iterations=<число>]`. Квадратные скобки обозначают необязательные части.
+For a new task, use `$orchestrator [parameters] -- task text`. To resume, use `$orchestrator plan=<path> [endpoint=<tag>] [iterations=<number>]`. Square brackets mark optional elements; do not type them.
 
-- Указывайте параметры как `ключ=значение` без пробелов вокруг знака равенства. Имена ключей пишутся строчными буквами. Значения должны быть непустыми. Синтаксис чата делит префикс по пробельным символам и сохраняет кавычки как часть значения.
-- Порядок именованных параметров произвольный. Модель можно передать как `model=sol` или отдельным токеном `sol`, один раз. До выбора модели первый токен без `=` становится моделью. После выбора модели первый такой токен начинает текст задания, если разделитель `--` пропущен.
-- Ставьте отдельный `--` перед текстом, особенно если он начинается с `имя=значение`. После разделителя все слова, включая похожие на параметры, входят в задание. Внутренние переносы строк сохраняются.
-- Провайдер по умолчанию относится к исполнителю. Основная модель текущей сессии управляет планом и проверяет результат.
+- Write named parameters as `key=value`, with no spaces around `=`. Keys are lowercase and values must not be empty. The chat parser splits the prefix on whitespace; quotation marks are literal characters, not shell quoting.
+- Named parameters can appear in any order. Specify the model once, either as `model=sol` or as a separate token such as `sol`. Before a model has been selected, the first token without `=` names the model. Once a model has been selected, the first such token starts the task text if `--` was omitted.
+- Put a separate `--` before the task, especially if it starts with `name=value`. Everything after the separator belongs to the task, even words that look like parameters. Internal line breaks are preserved.
+- The default provider applies to the executor. The primary model in the current session manages the plan and reviews the result.
 
 ```text
-$orchestrator sol Объясни назначение проекта
-$orchestrator effort=high model=sol -- timeout=30 в конфигурации. Объясни, кто читает этот параметр.
-$orchestrator model=luna iterations=0 -- Только чтение. Объясни структуру проекта
-$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 -- Добавь модульные тесты
-$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 endpoint=stepfun/fp8 effort=high iterations=4 -- Проверь обработку таймера
+$orchestrator sol Explain the purpose of this project
+$orchestrator effort=high model=sol -- timeout=30 appears in the configuration. Explain which component reads it.
+$orchestrator model=luna iterations=0 -- Read only. Explain the project structure.
+$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 -- Add unit tests
+$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 endpoint=stepfun/fp8 effort=high iterations=4 -- Check the timer handling
 ```
 
-## Выбор исполнителя, модели и маршрута
+## Choosing the executor, model and route
 
-### `provider`, `model` и `effort`
+### `provider`, `model` and `effort`
 
-Для `openai` доступны встроенные субагенты Codex. Укажите псевдоним или полный ID. Псевдонимы сопоставляются без учёта регистра. При отсутствии `effort` используется `high`, если он поддерживается выбранной моделью. Доступность проверяется по списку моделей клиента. Если список недоступен, ориентируйтесь на снимок реестра. [Реестр штатных моделей](../.agents/skills/orchestrator/references/models.md)
+With `openai` the executor is a native Codex subagent. Use an alias (case-insensitive) or a full ID. If you omit `effort`, the default is `high` when the selected model supports it. Check availability against the client's model list. If the list is unavailable, use the [native model registry snapshot](../.agents/skills/orchestrator/references/models.md).
 
-Для `openrouter` укажите полный ID из каталога, включая суффикс варианта, например `:free`. Скилл использует изолированный Codex CLI. При пропуске `effort` скрипт оставляет выбор серверу. Явное значение должно поддерживаться моделью, а закреплённый маршрут должен принимать параметры reasoning. Уровень `none` можно запрашивать только там, где он разрешён каталогом. В случае ошибки `unsupported_effort` смотрите варианты в `detail`. Доступность моделей и маршрутов из примеров со временем меняется. [Модели и effort OpenRouter](openrouter.md#модели-и-effort)
+For `openrouter`, supply the full catalog ID, including any variant suffix such as `:free`. The skill uses an isolated Codex CLI. If you omit `effort`, the server chooses. An explicit level must be supported by the model, and a pinned route must accept reasoning parameters. Request `none` only if the catalog allows it. On `unsupported_effort`, look in `detail` for alternatives. Availability of the example models and routes can change. See [OpenRouter models and effort](openrouter.md#models-and-effort).
 
 ### `endpoint`
 
-Укажите один точный тег маршрута выбранной модели. Например, `endpoint=stepfun/fp8` закрепляет StepFun FP8, если этот тег присутствует в каталоге модели. Базовый тег поставщика может охватывать несколько вариантов. Значение проверяется с учётом статуса маршрута, инструментов, reasoning и нулевой цены входа и выхода для `:free`. При `endpoint_unavailable` в `detail` перечисляются активные теги. Активный тег сам по себе ещё не гарантирует совместимость со всеми параметрами или доступ для аккаунта. [Проверка и подтверждение маршрута](openrouter.md#выбор-endpoint)
+Supply one exact route tag for the selected model. For example, `endpoint=stepfun/fp8` pins StepFun FP8 if the model's catalog lists that tag. A provider's base tag may cover several variants. Validation considers route status, tool support, reasoning and, for `:free`, zero input and output prices. If validation returns `endpoint_unavailable`, `detail` lists active tags. An active tag alone guarantees neither compatibility with every parameter nor access for your account. See [checking and confirming a route](openrouter.md#choosing-an-endpoint).
 
-При создании задания без `endpoint` действует обычная маршрутизация OpenRouter. При закреплении тега запросы этапа и последующих исправлений идут через него с отключённым переключением поставщика. При продолжении без параметра сохраняется текущий выбор, включая отсутствие закрепления.
+A new task without `endpoint` uses normal OpenRouter routing. When you pin a tag, requests for the stage and subsequent corrections use that route with provider fallback disabled. Resuming without this parameter preserves the current choice, including an unpinned route.
 
-### `iterations` и `plan`
+### `iterations` and `plan`
 
-`iterations` задаёт общий лимит исправлений по результатам ревью **для каждого этапа**. Значение по умолчанию — 3. Разрешены целые неотрицательные числа из цифр `0–9`. При `iterations=0` исполнитель может выполнить исходное задание и исправить ошибки в ходе этого запуска. После ревью дополнительного запуска через `fix` не будет. Сетевые повторы учитываются отдельно. При приёмке этапа счётчик исправлений обнуляется для следующего этапа.
+`iterations` sets the total number of **post-review corrections per stage**. The default is 3. Use a nonnegative integer written with ASCII digits `0–9`. At `iterations=0`, the executor may complete its original assignment and fix errors during that run, but there is no additional `fix` run after review. Network retries are counted separately. Acceptance resets the correction counter for the next stage.
 
-Пропуск `plan` и явное `plan=auto` запускают обычное планирование нового задания. Для короткой задачи достаточно одного этапа, для нескольких этапов создаётся Markdown-план. Чтобы возобновить такой план, передайте его путь. Одноэтапное задание без Markdown-плана можно найти по ID через интерфейс скрипта.
+Omitting `plan` or passing `plan=auto` starts normal planning for a new task. A short task needs only one stage. A multi-stage task gets a Markdown plan; pass its path to resume. To find a single-stage task, which has no Markdown plan, use its ID with the controller script.
 
-## От задания до приёмки
+## From task to acceptance
 
-Короткое задание выполняется за один этап. Несколько этапов получают план `.codex-orchestrator/plans/<id>.md`. В нём видны параметры, задания T1, T2 и контрольные точки CP1, CP2. Нумерация заданий начинается заново на каждом этапе. Исполнитель проходит группу целиком, самостоятельно исправляет ошибки сборки и останавливается на контрольной точке. Исправления по замечаниям оркестратора считаются отдельно.
+A short task runs as one stage. For multiple stages, `.codex-orchestrator/plans/<id>.md` records parameters, tasks such as T1 and T2, and checkpoints such as CP1 and CP2. Task numbering restarts at each stage. The executor completes the entire group, fixes build errors as it goes, then stops at the checkpoint. Fixes requested by the orchestrator after review are counted separately.
 
-Временный чек-лист OpenRouter переносится в план при возврате управления, в том числе при штатной отмене. У встроенного агента отметки поступают с отчётом. План отражает состояние из `.codex-orchestrator/runs/<id>/state.json`. Для продолжения многоэтапной задачи нужны план и состояние; у OpenRouter сохраните также созданные снимки. Одноэтапное задание не создаёт Markdown-план: обращайтесь к нему по ID. Не редактируйте чекбоксы вручную. Несовпадение останавливает запуск. Сведения о текущем этапе в JSON считаются от нуля.
+The temporary OpenRouter checklist is copied into the plan when control returns, including after a graceful cancellation. A native agent returns its checkmarks with its report. The plan reflects `.codex-orchestrator/runs/<id>/state.json`. To resume a multi-stage task you need both files; for OpenRouter, keep the generated snapshots as well. A single-stage task has no Markdown plan: use its ID. Do not edit the checkboxes by hand; a mismatch stops the run. The current stage index in JSON is zero-based.
 
 ```text
 $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md
@@ -62,25 +64,25 @@ $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md endpoint=stepfu
 $orchestrator plan=.codex-orchestrator/plans/0123456789abcdef.md endpoint=stepfun/fp8 iterations=4
 ```
 
-Подставьте путь, выданный при создании плана. Исполнитель сохраняет модель и effort. После прерывания восстанавливается состояние файлов и задач. Контекст предыдущего процесса OpenRouter заново не передаётся. Незавершённое ревью проводится перед переходом дальше.
+Substitute the path returned when your plan was created. The executor keeps its model and effort. After interruption, file and task state is recovered; the previous OpenRouter process's context is not replayed. Finish any outstanding review before advancing.
 
-Первая команда сохраняет текущий лимит. Вторая задаёт общий лимит в три исправления на этап. Если уже потрачено два, остаётся одно. Скрипт показывает `iterations` и `corrections` через `status ID`. Чтобы обновить лимит без запуска исполнителя, передайте `resume ID` через stdin объект `{"iterations":3}`. Подойдёт и путь плана вместо ID. Команда обновит состояние и Markdown. Значение ниже уже потраченного вернёт `below_corrections`.
+The first command keeps the current limit. The second sets a total of three corrections per stage; if two have already been used, one remains. `status ID` shows `iterations` and `corrections`. To update the limit without starting an executor, pass `{"iterations":3}` on stdin to `resume ID`. You can use the plan path instead of the ID. The command updates the state and the Markdown plan. A limit below the number already used returns `below_corrections`.
 
-Третья команда закрепляет маршрут впервые или заменяет сохранённый тег. Лимит сохраняется. Четвёртая одновременно задаёт маршрут и лимит. Выберите тег из каталога уже сохранённой модели. Скрипт проверит сохранённый `effort` вместе с тегом. Новый маршрут действует со следующего запуска исполнителя, включая исправления. Уже принятые этапы, рабочие снимки и текущий статус сохраняются. Чтобы вернуться с закреплённого маршрута к автоматическому выбору, начните новое задание без `endpoint`. Пустое значение, `null` и специальный режим `auto` для `endpoint` не предусмотрены.
+The third command pins a route for the first time or replaces the saved tag, keeping the limit. The fourth sets both route and limit. Choose a tag from the catalog for the already-saved model. The script validates the tag together with the saved `effort`. The route takes effect on the next executor run, including a correction run. Accepted stages, working snapshots and current status are preserved. To go back to automatic routing from a pinned route, start a new task without `endpoint`. An empty value, `null` and a special `auto` mode are not supported for `endpoint`.
 
-Для изменения только настроек без запуска исполнителя используйте `resume ID` с JSON через stdin. Пример для PowerShell
+To change settings without starting an executor, pass JSON on stdin to `resume ID`. For example, in PowerShell:
 
 ```powershell
 '{"endpoint":"stepfun/fp8","iterations":4}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py resume 0123456789abcdef
 ```
 
-При ошибке проверки маршрута или лимита оба параметра остаются прежними. Сверьте результат через `status ID`.
+If route or limit validation fails, neither setting changes. Check the result with `status ID`.
 
-После обновления настроек продолжайте работу согласно статусу. Для `ready` можно запускать следующий этап. При `delegated` дождитесь отчёта штатного субагента, при `running` наблюдайте через `status ID`, не запускайте второго исполнителя. При `review` завершите ревью, при `awaiting_verify` подтвердите проверки на хосте через `verify ID` до `accept ID`. Для `blocked` или `interrupted` используйте порядок восстановления ниже. Завершённый план вернёт `already_complete`. Для плана `openai` параметр `endpoint` вернёт `endpoint_requires_openrouter`. Продолжение принимает путь плана, `iterations` и `endpoint`. Попытка передать новый `model`, `provider`, `effort` или текст задания вернёт `resume_only`.
+After updating settings, proceed according to the current status. For `ready`, you can start the next stage. For `delegated`, wait for the native subagent's report. For `running`, observe via `status ID`; do not start a second executor. For `review`, finish the review. For `awaiting_verify`, attest to the host checks with `verify ID` before `accept ID`. For `blocked` or `interrupted`, use the recovery procedures below. A completed plan returns `already_complete`. Supplying `endpoint` for an `openai` plan returns `endpoint_requires_openrouter`. Resume accepts the plan path, `iterations` and `endpoint`. Trying to pass a new `model`, `provider`, `effort` or task text returns `resume_only`.
 
-## Параметры управляющего скрипта
+## Controller script options
 
-Команда чата передаёт параметры скиллу. Для автоматизации и диагностики запускайте управляющий скрипт из корня установленного проекта. Аргументы действий, принимающих данные, передаются JSON через stdin в UTF-8. Для действий над сохранённым запуском используйте ID из 16 строчных шестнадцатеричных цифр или путь сохранённого плана с прямыми слешами. В PowerShell строку с `$orchestrator` заключайте в одинарные кавычки, чтобы оболочка сохранила знак доллара.
+Chat commands pass parameters to the skill. For automation or diagnostics, run the controller script from the installed project's root. For actions that take data, pass arguments as UTF-8 JSON on stdin. Address a saved run by its 16-character lowercase hexadecimal ID or by the saved plan path, using forward slashes. In PowerShell, single-quote strings containing `$orchestrator` so the shell preserves the dollar sign.
 
 ```powershell
 $script = '.agents/skills/orchestrator/scripts/orchestrator.py'
@@ -90,36 +92,36 @@ python -I -B $script --version
 python -I -B $script status 0123456789abcdef
 ```
 
-`parse` проверяет синтаксис без сети и возвращает разобранные параметры. Для команды продолжения он не читает план. `check` проверяет каталог OpenRouter без запуска модели. В JSON укажите `model` и, при необходимости, `endpoint` и `effort`. Для действий над реальным запуском подставьте его ID. `status` возвращает сохранённые параметры и прогресс, а `resume` проверяет и сохраняет явные изменения без запуска исполнителя.
+`parse` checks syntax offline and returns the parsed parameters. Parsing a resume command does not read the plan file. `check` checks the OpenRouter catalog without invoking a model. Pass `model` in JSON and, if needed, `endpoint` and `effort`. Replace the sample ID with the real run ID for actions on existing runs. `status` returns saved settings and progress; `resume` validates and saves explicit changes without starting the executor.
 
-| Флаг скрипта | Применение |
+| Script flag | When to use it |
 | --- | --- |
-| `--timeout <секунды>` | Положительное целое, по умолчанию 3600. Лимит текущего запуска OpenRouter, включая проверку каталога и ожидание сетевых повторов. В плане не сохраняется. |
-| `--quiet-progress` | При запуске OpenRouter убирает периодические сообщения из stderr. Прогресс продолжает записываться в `progress.json`, итог возвращается JSON в stdout. |
-| `--tool-dir <каталог>` | Повторяемый флаг для доступа к установленным инструментам OpenRouter. Путь должен указывать на существующий каталог. Домашний каталог, корень проекта и корень диска не принимаются. Для путей с пробелами используйте кавычки оболочки. |
-| `--independent` | Только с `review` для независимой проверки заблокированного этапа OpenRouter. Требует отчёт через stdin. |
-| `--version`, `--help` | Показывают версию установленного скрипта и справку по интерфейсу. |
+| `--timeout <seconds>` | Positive integer; defaults to 3600. Limits the current OpenRouter run, including catalog checks and time spent waiting for network retries. Not saved in the plan. |
+| `--quiet-progress` | Suppresses periodic OpenRouter progress messages on stderr. Progress still goes to `progress.json` and stdout still returns the final JSON. |
+| `--tool-dir <directory>` | Repeat this flag to grant the OpenRouter executor access to installed tools. The path must be an existing directory, not the home directory, project root or drive root. Use your shell's quoting for paths with spaces. |
+| `--independent` | Used only with `review` for independent review of a blocked OpenRouter stage. Requires a report on stdin. |
+| `--version`, `--help` | Show the installed script version and interface help, respectively. |
 
 ```powershell
 python -I -B $script run 0123456789abcdef --timeout 1800 --quiet-progress --tool-dir 'C:/SDK/PlatformIO' --tool-dir 'C:/Tools/compiler/bin'
 ```
 
-`run` действительно запускает текущий этап OpenRouter. Параметры `--timeout` и `--tool-dir` при необходимости передаются заново. Каталоги SDK в примере замените установленными путями. [Особенности инструментов и изоляции OpenRouter](openrouter.md#что-запускается-без-endpoint)
+`run` actually starts the current OpenRouter stage. Pass `--timeout` and `--tool-dir` again when needed. Replace the example SDK paths with directories on your machine. See [OpenRouter tooling and isolation](openrouter.md#what-runs-without-an-endpoint).
 
-### Область работы при `init`
+### Specifying scope at `init`
 
-`init` создаёт новое состояние из поля `command` с командой чата и подготовленного списка `stages`. Для каждого этапа укажите непустой список `tasks` и массив `scope` с путями для правок. Для одного этапа можно опустить `stages` и использовать `scope` верхнего уровня. Тогда текст команды станет единственным заданием этапа.
+`init` creates new state from a `command` field containing the chat command and a prepared `stages` list. For each stage, supply a nonempty `tasks` list and a `scope` array listing the paths it may edit. For a single stage you can omit `stages` and use top-level `scope` instead. The command's task text then becomes the stage's only task.
 
-- В `scope` и `read_scope` используйте относительные пути от корня проекта с прямыми слешами. Завершающий `/` обозначает поддерево, например `src/`. Указывайте пути без `.` и `..`.
-- В OpenRouter массив `read_scope` дополняет пути `scope` при подготовке копии. Опущенный `read_scope` оставляет все допустимые файлы проекта. Пустой `read_scope: []` оставляет только `scope`. Значение для этапа имеет приоритет над верхним уровнем. Исключения для секретов и служебных файлов действуют в обоих случаях.
-- Для строгого чтения задайте `readonly: true` и пустой `scope`. Для этапа с проверками без ожидаемого diff можно указать пустой `scope` при обычном режиме. Непустой `scope` в OpenRouter означает, что при приёмке ожидаются изменения.
-- У штатного субагента нет снимка OpenRouter: `read_scope`, `host_commands`, а также непустые `required_checks` и `environments` при `init` вернут `external_only`. Проверяйте результат непосредственно в проекте.
-- Для `openai` оркестратор передаёт в `resolved_model` проверенный ID встроенной модели. Поле `task_type` можно указать для группировки статистики. По умолчанию это `implementation`.
+- In `scope` and `read_scope` use paths relative to the project root, with forward slashes and no `.` or `..` components. A trailing `/` denotes a subtree, for example `src/`.
+- For OpenRouter, `read_scope` supplements `scope` when the working copy is prepared. Omitting `read_scope` includes all eligible project files. With `read_scope: []` only `scope` is included. A stage-level value overrides the top-level setting. Exclusions for secrets and internal files apply in either case.
+- For strict read-only work, set `readonly: true` and leave `scope` empty. In ordinary mode you may use an empty `scope` for a checks-only stage where no diff is expected. A nonempty OpenRouter `scope` means acceptance expects changes.
+- A native subagent has no OpenRouter snapshot: supplying `read_scope`, `host_commands`, or nonempty `required_checks` or `environments` at `init` returns `external_only`. Verify the result directly in the project.
+- For `openai`, the orchestrator puts the verified native model ID in `resolved_model`. Optionally set `task_type` to group statistics. It defaults to `implementation`.
 
 ```powershell
 @'
 {
-  "command": "$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 -- Изучи README.md",
+  "command": "$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 -- Read README.md",
   "readonly": true,
   "scope": [],
   "read_scope": ["README.md"],
@@ -128,37 +130,37 @@ python -I -B $script run 0123456789abcdef --timeout 1800 --quiet-progress --tool
 '@ | python -I -B $script init
 ```
 
-`init` возвращает `id` и путь `plan`, если этапов несколько. Для одного этапа `plan` равен `null`. В примере выше создаётся состояние задания на чтение. В многоэтапном задании `stages` задаёт порядок групп, каждую из которых исполнитель проходит до своей контрольной точки.
+`init` returns an `id` and, if there are multiple stages, a `plan` path. For a single stage, `plan` is `null`. The example above creates state for a read-only task. For a multi-stage task, `stages` defines the order of the groups; the executor completes each group up to its checkpoint.
 
 ```powershell
 @'
 {
-  "command": "$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 iterations=2 -- Исправь таймер и добавь тесты",
+  "command": "$orchestrator provider=openrouter model=deepseek/deepseek-v4.1-flash-1214 iterations=2 -- Fix the timer and add tests",
   "read_scope": ["pyproject.toml", "src/", "tests/"],
   "stages": [
-    {"tasks": ["Исправь расчёт таймера", "Проверь существующие тесты"], "scope": ["src/timer.py"]},
-    {"tasks": ["Добавь тест переполнения"], "scope": ["tests/test_timer.py"]}
+    {"tasks": ["Fix the timer calculation", "Check existing tests"], "scope": ["src/timer.py"]},
+    {"tasks": ["Add an overflow test"], "scope": ["tests/test_timer.py"]}
   ]
 }
 '@ | python -I -B $script init
 ```
 
-Для одноэтапного запуска без Markdown-плана передавайте его ID непосредственно в `status`, `resume` и `run`. Для многоэтапного запуска подходит как ID, так и выданный `init` путь плана.
+For a single-stage run without a Markdown plan, pass the ID directly to `status`, `resume` and `run`. For multi-stage runs either the ID or the plan path returned by `init` will work.
 
-## Локальная проверка этапа OpenRouter
+## Verifying an OpenRouter stage locally
 
-Если изоляция закрыла доступ к виртуальному окружению или инструментам, используйте `verify ID` для записи проверок, выполненных на хосте. Команда доступна для этапа в `blocked` или `review`. Для `interrupted` сначала откройте сохранённый снимок через `review ID`.
+If isolation prevents access to the virtual environment or tools, use `verify ID` to record checks you ran on the host. This action is available when the stage is `blocked` or in `review`. For `interrupted`, open the saved snapshot with `review ID` first.
 
-1. Выполните `status ID` и `diff ID`, сверьте изменения и требования этапа. Сохраните `changes.digest` до начала тестов.
-2. Запустите обязательные команды на сохранённой копии `work` с зависимостями хоста. Проверьте, что они используют исходники копии. Запишите команды, коды выхода и краткие результаты.
-3. Передайте результат в `verify ID` через stdin. `verify` регистрирует уже выполненные проверки. Поле `command` хранится как текст.
-4. При статусе `review` завершите приёмку через `accept ID`. Он ещё раз проверяет базу и рабочий снимок перед переносом файлов.
+1. Run `status ID` and `diff ID`, review the changes against the stage requirements, and save `changes.digest` before testing.
+2. Run the required commands against the saved `work` snapshot with host dependencies. Verify they use source files from that snapshot. Record commands, exit codes and a brief result.
+3. Pass the results to `verify ID` on stdin. `verify` records checks you have already run; the `command` field is stored as text.
+4. In `review`, complete acceptance with `accept ID`. It rechecks the base and working snapshot before transferring files.
 
 ```powershell
 $script = '.agents/skills/orchestrator/scripts/orchestrator.py'
 $id = '0123456789abcdef'
 $snapshot = python -I -B $script status $id | ConvertFrom-Json
-# Выполните проверки в work и заполните отчёт фактическими результатами.
+# Run the checks in work and fill in the report with the actual results.
 @{
     digest = $snapshot.changes.digest
     reason = 'The worker sandbox could not access the host virtual environment.'
@@ -176,13 +178,13 @@ $snapshot = python -I -B $script status $id | ConvertFrom-Json
 } | ConvertTo-Json -Depth 6 | python -I -B $script verify $id
 ```
 
-Для каждого `passed` в `build` и `tests` нужна успешная команда соответствующего `kind`. Для Ruff, mypy и других дополнительных проверок используйте `other`. Включите все обязательные команды из карточки этапа. Указывайте `skipped` только для неприменимых проверок и объясняйте это в отчёте. Ненулевой код выхода или несовпадение снимка блокируют сохранение нового отчёта. В `report.local_verification` сохраняются причина, отпечаток снимка и записи проверок. После приёмки этот отчёт и исходный `executor_report`, если он есть, доступны в истории этапа в `state.json`. Повторный запуск модели и расходование лимита исправлений для этого шага не требуются.
+Each `passed` value in `build` or `tests` must have a successful command of the corresponding `kind`. Use `other` for Ruff, mypy and additional checks. Include every command required by the stage specification. Use `skipped` only for checks that do not apply, and explain why in the report. A nonzero exit code or a snapshot mismatch prevents the new report from being saved. `report.local_verification` records the reason, snapshot digest and checks. After acceptance, this report and the original `executor_report`, if present, are available in the stage history in `state.json`. This step does not rerun the model or use a correction attempt.
 
-## Заблокированный этап OpenRouter
+## Recovering a blocked OpenRouter stage
 
-При `blocked` прочитайте `status ID` и `diff ID`. В `report.issues` перечислены причины. Например, для этапа из двух пунктов с `done:[1]` появятся `incomplete_done`, `expected_done:[1,2]` и `missing_done:[2]`. Ошибка тестов отмечается отдельно как `failed_tests`. Если нужны правки, передайте `fix ID` с замечаниями.
+If the status is `blocked`, read `status ID` and `diff ID`. The reasons are listed in `report.issues`. For example, a two-item stage with `done:[1]` yields `incomplete_done`, `expected_done:[1,2]` and `missing_done:[2]`. A test failure is reported separately as `failed_tests`. If changes are needed, send feedback to `fix ID`.
 
-Когда реализация уже готова, проверьте все пункты и повторите проблемные проверки на сохранённой копии `work`. Убедитесь, что импорты идут из этой копии. Опишите команды, результаты, причины расхождений и пропуски в собственном отчёте. Пример для PowerShell после успешных проверок двух пунктов:
+If the implementation is already complete, review every item and rerun the problematic checks against the saved `work` copy. Make sure imports resolve to that copy. Write your own report listing the commands, results, reasons for discrepancies and any skipped checks. PowerShell example after successfully checking two items:
 
 ```powershell
 $script = '.agents/skills/orchestrator/scripts/orchestrator.py'
@@ -190,59 +192,59 @@ $id = '0123456789abcdef'
 '{"report":{"status":"done","done":[1,2],"summary":"T1 and T2 verified in work. Host pytest passed with project dependencies missing in sandbox. No build required.","build":"skipped","tests":"passed"}}' | python -I -B $script review $id --independent
 ```
 
-Для ранее проваленной или неподтверждённой проверки требуется `passed`. Скрипт проверяет полноту отчёта, неизменность базы и рабочей копии, непустой diff и границы scope. Сами тесты выполняет оркестратор. Прямой `accept` из blocked запрещён.
+A previously failed or unconfirmed check must now be `passed`. The script checks report completeness, whether the base and working copy are unchanged, that the diff is nonempty and that changes stay in scope. The orchestrator runs the tests itself. You cannot `accept` directly from `blocked`.
 
-Переход в review не вызывает модель, не расходует исправления и не переносит файлы. Сверьте результат и отдельно выполните `accept ID`. В истории этапа сохранятся исходный `executor_report` и независимый `report` с ролью оркестратора и временем проверки.
+Moving to `review` does not invoke a model, use a correction attempt or transfer files. Inspect the result, then run `accept ID` separately. The stage history retains the original `executor_report` and the independent `report`, including the orchestrator's role and review time.
 
-## Прерванный этап OpenRouter
+## Recovering an interrupted OpenRouter stage
 
-1. Выполните `status ID` и `diff ID`. При `outside_scope` поле `detail` содержит запрещённые пути. Проверьте их в сохранённой копии. Кеши pytest, Ruff и mypy исключаются даже из старых снимков.
-2. Для локального ревью выполните `review ID`. Исходная база должна совпадать с проектом. Для этапа с записью нужен непустой diff в пределах scope. Для прерванного этапа только для чтения допустим пустой diff. Скрипт оставляет проверки в состоянии unverified. Подтвердите обязательные проверки через verify. Для восстановленного этапа только для чтения verify требуется и перед приёмкой пустого diff.
+1. Run `status ID` and `diff ID`. For `outside_scope`, `detail` lists the disallowed paths. Inspect them in the saved copy. pytest, Ruff and mypy caches are excluded even for older snapshots.
+2. For local review, run `review ID`. The original base must still match the project. A writable stage needs a nonempty, in-scope diff; an interrupted read-only stage may have an empty one. The script leaves checks `unverified`. Confirm required checks with `verify`. For a recovered read-only stage, `verify` is required even if you are accepting an empty diff.
 
-   Если Windows отказала в переименовании полностью скопированного снимка, оркестратор использует его под именем candidate. Поле work_path в выводе run, review или status указывает рабочий каталог для проверок. В snapshot_warning указаны операция и код ОС. Ошибки копирования сохраняются как snapshot_io и не превращают частичную копию в рабочий снимок. Для старого прерванного запуска только для чтения review может открыть candidate без work, если все допустимые файлы совпадают с base по хешам и режимам.
-3. Если нужно исправление, передайте `fix ID` JSON через stdin, например `{"feedback":"Используй TOMLKit для точечных правок и проверь сохранность комментариев."}`. Это доступно и прямо из interrupted. Только последующий `run ID` вызывает исполнителя.
+   If Windows refuses to rename a fully copied snapshot, the orchestrator uses the directory under its `candidate` name. Use `work_path` in the output of `run`, `review` or `status` to find the working directory for checks. `snapshot_warning` identifies the operation and OS error code. Copy failures are recorded as `snapshot_io`; a partial copy does not become a working snapshot. For an older interrupted read-only run with a `candidate` but no `work`, `review` can open the candidate if all eligible files match `base` in hash and mode.
+3. If changes are needed, pass JSON on stdin to `fix ID`; for example, `{"feedback":"Use TOMLKit for targeted edits and verify that comments are preserved."}`. You can do this directly from `interrupted` as well. Only a subsequent `run ID` invokes the executor.
 
-Для внешнего исполнителя статус `running` означает активный управляющий процесс. `status ID` читает атомарные снимки без блокировки и показывает progress и interim_report текущей попытки. Отметки исполнителя в interim_report.done предварительные. Для нового плана разделите большую карточку на небольшие пункты tasks одного этапа, например реализация, подключение, регрессионные тесты и документация.
+For an external executor, `running` means the controller process is active. `status ID` reads atomic snapshots without taking the lock and shows the current attempt's `progress` and `interim_report`. The executor's checkmarks in `interim_report.done` are provisional. When creating a new plan, split a large assignment into small `tasks` within one stage, such as implementation, integration, regression tests and documentation.
 
-Если процесс исчез, status показывает interrupted с причиной controller_exited. Это чтение не изменяет план и не снимает оставшуюся блокировку. Перед восстановлением проверьте, завершились ли процессы, и сопоставьте номер попытки со снимком. При штатном выходе progress.json содержит phase=finished и результат.
+If the controller process disappears, `status` shows `interrupted` with reason `controller_exited`. This read does not change the plan or remove a leftover lock. Before recovery, check that the processes have exited and match the attempt number to the snapshot. On an orderly exit, `progress.json` contains `phase=finished` and the result.
 
-Во время работы смотрите `.codex-orchestrator/runs/ID/НОМЕР/progress.json`. Номер этапа начинается с 1. Каждые 30 секунд обновляются время, номер попытки, число файлов с изменёнными метаданными и время с последнего изменения. Файл хранит последнее наблюдение, итог даёт status. По умолчанию эти данные дублируются в stderr. Для автоматического ожидания используйте `--quiet-progress` и один блокирующий вызов инструмента. stdout содержит итоговый JSON. Доступность непрерывного ожидания зависит от клиента.
+While a run is active, inspect `.codex-orchestrator/runs/ID/STAGE_NUMBER/progress.json` (stage numbering starts at 1). Every 30 seconds it updates the timestamp, attempt number, number of files with changed metadata and time since the last change. The file contains the latest observation; use `status` for the outcome. By default, progress is also written to stderr. For automated waiting, use `--quiet-progress` and one blocking tool call. stdout contains the final JSON. Whether continuous waiting is available depends on the client.
 
-Внешняя копия сохраняется в каталоге этапа как work, исходный снимок как base. Проверка выполняется через git diff --no-index и контрольные суммы. После приёмки скрипт переносит изменения только в согласованных путях. Индекс Git остаётся нетронутым. Для встроенного исполнителя действует прежняя работа с файлами самого проекта. Commit и push требуют разрешения пользователя.
+For the external executor, the stage directory normally holds the working copy in `work` and the original snapshot in `base`. Verification uses `git diff --no-index` and checksums. On acceptance, the script transfers changes only within the agreed paths. The Git index is untouched. The native executor still works on the project files themselves. Commit and push require user permission.
 
-## Промежуточный отчёт и обязательные проверки OpenRouter
+## Interim reports and required OpenRouter checks
 
-Рядом с `progress.json` скрипт атомарно обновляет `interim-<попытка>.json` каждые 30 секунд и при выходе из запуска. Файл содержит номера выполненных пунктов, пути с изменившимися метаданными, краткую заметку из `WORKER-REPORT.md` и доступные результаты команд. Заметка ограничена 8 КиБ UTF-8. Её последняя версия доступна следующей попытке. Служебные файлы в проект не переносятся. Сверяйте `interim_report.attempt` с `attempt` из `status` и проверяйте фактический diff.
+Alongside `progress.json`, the script atomically updates `interim-<attempt>.json` every 30 seconds and at the end of the run. The file records completed item numbers, paths with changed metadata, a short note from `WORKER-REPORT.md` and available command results. The note is limited to 8 KiB of UTF-8 text. Its latest version is available to the next attempt. These internal files are not transferred into the project. Compare `interim_report.attempt` with `attempt` from `status` and inspect the actual diff.
 
-В `init` на уровне этапа или всего плана можно указать окружения и список обязательных проверок хоста.
+At `init`, you can specify environments and required host checks for the entire plan or an individual stage.
 
 ```json
 {"environments":{"K":"C:/core/Scripts/python.exe","G":"C:/gui/Scripts/python.exe"},"required_checks":{"K.lint":"other","K.full":"tests","G.target":"tests","G.full":"tests"}}
 ```
 
-Идентификаторы содержат до 64 латинских букв, цифр, точек, дефисов и подчёркиваний и начинаются с буквы или цифры. Допустимые значения — `build`, `tests` и `other`. Перед запуском скрипт проверяет, попадает ли интерпретатор в явно предоставленный каталог инструментов и доступен ли файл. `provided` не гарантирует импорт зависимостей внутри изоляции. Для `host_only` и `unavailable` без явного списка добавляется проверка tests с именем окружения. Старые обозначения вида `K C:/core/Scripts/python.exe` в задании поддерживаются.
+Identifiers are at most 64 ASCII letters, digits, periods, hyphens or underscores, and start with a letter or digit. The allowed check kinds are `build`, `tests` and `other`. Before launching, the script checks whether the interpreter file exists and falls within an explicitly supplied tool directory. A `provided` result does not guarantee dependencies will import inside isolation. For `host_only` and `unavailable` environments without an explicit list, the script adds a `tests` check named for the environment. Legacy task notation such as `K C:/core/Scripts/python.exe` is still supported.
 
-`status.pending_verify` перечисляет обязательные проверки. Передайте все результаты в одном `verify` для текущего digest. Каждой обязательной команде в checks добавьте поле `id` с соответствующим ключом, сохранив kind, command, exit_code и summary. При сбое MSYS ключ вида `msys.pytest.2` отсылает ко второй команде попытки. `accept` отклонит неподтверждённый этап даже в статусе review. Хост самостоятельно запускает команды после проверки кода в work.
+`status.pending_verify` lists required checks. Submit all results for the current digest in one `verify` call. In `checks`, add the corresponding required `id` to each command and retain `kind`, `command`, `exit_code` and `summary`. After an MSYS failure, a key such as `msys.pytest.2` refers to the second command of the attempt. `accept` rejects an unverified stage even in `review`. The host reviews the code in `work` and runs the commands independently.
 
-## Замечания после проверки
+## Feedback after review
 
-Для исправлений OpenRouter в режиме записи передайте через stdin в `fix ID` объект вида
+For a writable OpenRouter stage, pass correction feedback on stdin to `fix ID` in this form:
 
 ```json
-{"feedback":"Исправь ошибки проверки.","findings":[{"id":"K.lint","command":"ruff check src","exit_code":1,"path":"src/main.py","line":21,"summary":"F821, отсутствует импорт."},{"summary":"Обнови документацию."}]}
+{"feedback":"Fix the verification failures.","findings":[{"id":"K.lint","command":"ruff check src","exit_code":1,"path":"src/main.py","line":21,"summary":"F821: missing import."},{"summary":"Update the documentation."}]}
 ```
 
-Обязательно непустое feedback. В списке findings от 1 до 64 элементов, обязателен только summary. Номер строки указывайте вместе с путём, целочисленный код выхода — с командой. Эти данные получает внешний исполнитель, исключите секреты и сырые логи. Команды автоматически не запускаются.
+`feedback` must be nonempty. If supplied, `findings` contains 1–64 items; only `summary` is required on each item. A line number needs an accompanying path, and an integer exit code needs a command. The external executor receives this data: exclude secrets and raw logs. The commands in the feedback do not execute automatically.
 
-Каждый fix создаёт новые пункты F в WORKER-CHECKLIST.md. При одном feedback без списка создаётся F1. Отметки T сохраняются, а fix_done и fix_total отражают отдельный прогресс. Пункты F носят информационный характер, перед приёмкой проверьте все замечания. В interim и progress поле summary_attempt указывает попытку последнего изменения текста, null означает отсутствие текста или неизвестное происхождение.
+Each `fix` creates new F items in `WORKER-CHECKLIST.md`. With only `feedback` and no findings list, it creates F1. T checkmarks are preserved; `fix_done` and `fix_total` track correction progress separately. F items are informational: review all findings before acceptance. In interim and progress data, `summary_attempt` identifies the attempt that last changed the text. A value of `null` means that there is no text or its origin is unknown.
 
-Действие `pytest-plugins` читает регистрацию pytest-qt из метаданных выбранного Python и проверяет переменные автозагрузки и PYTEST_ADDOPTS без запуска тестов. Параметры проекта и явные флаги команды сверяйте отдельно. При включённой автозагрузке повторный -p pytestqt.plugin не нужен.
+The `pytest-plugins` action reads pytest-qt registration from the selected Python interpreter's metadata and checks plugin autoload variables and `PYTEST_ADDOPTS` without running tests. Check project settings and explicit command flags separately. With autoload enabled, do not add `-p pytestqt.plugin` again.
 
-### Ход проверок хоста
+### Tracking host checks
 
-В отчёте различай сквозной номер attempt и номер stage_attempt внутри этапа. Статус awaiting_verify означает готовность реализации к независимому ревью и обязательным проверкам на хосте. Перед accept всё равно нужен verify. Реальные дефекты возвращай через fix.
+In the report, distinguish `attempt` (the run-wide attempt number) from `stage_attempt` (the attempt within the stage). `awaiting_verify` means the implementation is ready for independent review and required host checks. You must still `verify` before `accept`. Send actual defects back via `fix`.
 
-Для каждого обязательного id сначала передай через stdin в `host-check ID` событие start. Выполни проверенную команду самостоятельно на снимке work и сразу передай finish той же командой оркестратора. Не передавай секреты, личные пути или полные логи. Примеры двух отдельных вызовов
+For each required ID, first send a `start` event on stdin to `host-check ID`. Run the reviewed command yourself against the `work` snapshot, then immediately send `finish` via the same controller action. Do not send secrets, private paths or full logs. The following are two separate calls:
 
 ```json
 {"event":"start","digest":"<changes.digest>","id":"G.full","command":"python -m pytest -q"}
@@ -252,41 +254,41 @@ $id = '0123456789abcdef'
 {"event":"finish","digest":"<changes.digest>","id":"G.full","exit_code":0,"summary":"1256 passed, 12 warnings","passed":1256,"warnings":12,"warning_categories":{"Qt":12}}
 ```
 
-Записывай и неудачные попытки. При нативном сбое укажи native_crash=true и фактический ненулевой exit_code. Для повторного start обязателен retry_reason. Не повторяй до случайного успеха. Сверяй host_progress.current, completed, remaining, results и runs через status. Оцени flaky, native_crash, requires_attention, warning_delta и категории предупреждений перед приёмкой. Сообщай о нестабильности даже после успешного повтора. Если все обязательные команды записаны, в verify используй `"checks":["recorded"]` с обычными digest, reason и report.
+Record unsuccessful attempts as well. For a native crash, set `native_crash=true` and supply the actual nonzero `exit_code`. A repeated `start` requires `retry_reason`. Do not repeat a check until it happens to pass. Use `status` to check `host_progress.current`, `completed`, `remaining`, `results` and `runs`. Before acceptance, review `flaky`, `native_crash`, `requires_attention`, `warning_delta` and warning categories. Report instability even if a retry passes. If all required commands have been recorded, use `"checks":["recorded"]` in `verify` with the usual `digest`, `reason` and `report`.
 
-Если тест проходит отдельно и падает в полном наборе, воспроизведи минимальную пару в исходном и обратном порядке в отдельных процессах. Проверь общие фикстуры, очистку состояния, фоновые задачи и завершение цикла событий Qt. Проверь исправление в исходном порядке и полным набором. Не скрывай сбой перестановкой или исключением тестов.
+If a test passes alone and fails in the full suite, reproduce the smallest pair in its original and reverse order in separate processes. Check shared fixtures, state cleanup, background tasks and Qt event-loop shutdown. Verify the fix in the original order and with the full suite. Do not conceal a failure by reordering or excluding tests.
 
 
-События host-check являются записями оркестратора. Они не запускают команды. На этапе допускается одна активная проверка. Статус remaining описывает выполнение команд, pending_verify описывает подтверждение снимка. Отчёт verify хранит все попытки в local_verification.runs, а сводку по ключам в host_results. При fix журнал предыдущего снимка сохраняется в past_host_logs. Старый формат verify без событий поддерживается без восстановления неизвестных повторов.
+`host-check` events are records, not command executions. A stage can have one active check. `remaining` describes command execution; `pending_verify` describes snapshot attestation. The `verify` report stores all attempts in `local_verification.runs` and a per-key summary in `host_results`. A `fix` keeps the previous snapshot's log in `past_host_logs`. The older `verify` format without events is still supported, but it does not reconstruct unknown retries.
 
-Поле flaky означает успешный результат после сбоя на том же снимке по тому же id. Это повод выяснить причину. Для кодов Windows 0xC0000005, 0xC0000409 и 0xC0000374 признак native_crash выставляется автоматически. warning_delta сравнивает число предупреждений с последним принятым этапом, содержащим данные для того же id. При отсутствии данных дельта равна null. Передавай ноль для подтверждённого отсутствия предупреждений.
+`flaky` means a result passed after failing for the same ID on the same snapshot. Investigate the cause. The Windows codes `0xC0000005`, `0xC0000409` and `0xC0000374` set `native_crash` automatically. `warning_delta` compares the warning count with the last accepted stage that had data for that ID. It is `null` when no comparison is available. Pass zero when you have verified there were no warnings.
 
-### Фиксация команд и разделённый набор тестов
+### Recording commands and splitting a test suite
 
-При init укажите `required_checks` и `host_commands` с одинаковыми ключами. Для старого этапа ready без попыток и команд используйте один раз `plan-checks ID` с объектом вида `{"G.full":"python -m pytest -q"}` на stdin. Передайте все объявленные ключи. Для ранее начатых этапов сохранена работа без списка команд. Проверяйте `status.check_plan` и `preflight-N.json` в папке этапа. Снимок хранит окружения, результат пробы MXC и исходные отметки T и F. Запланированные команды остаются локальными. Передача исполнителю очищенных диагностических данных выполняется отдельно через findings.
+At `init`, supply `required_checks` and `host_commands` with matching keys. For an older `ready` stage with no attempts or commands yet, you can call `plan-checks ID` once, passing an object such as `{"G.full":"python -m pytest -q"}` on stdin. Include all declared keys. Stages that are already underway remain compatible without a command list. Inspect `status.check_plan` and `preflight-N.json` in the stage directory. The snapshot records the environments, MXC probe result and initial T and F checkmarks. Planned commands stay local. To share sanitized diagnostics with the executor, supply them separately in `findings`.
 
-Если разрешено разделение полного набора, сохраните исходную команду как обозначение набора. Пример двух событий host-check для повтора после сбоя с выполнением в двух процессах
+If splitting the full suite is allowed, retain the original command as the suite identifier. These two `host-check` events record a retry in two processes after a failure:
 
 ```json
-{"event":"start","id":"G.full","digest":"<digest>","command":"python -m pytest -q","retry_reason":"Сбой общего процесса Qt","part_commands":["python -m pytest core","python -m pytest gui"]}
+{"event":"start","id":"G.full","digest":"<digest>","command":"python -m pytest -q","retry_reason":"Shared Qt process crashed","part_commands":["python -m pytest core","python -m pytest gui"]}
 ```
 
 ```json
-{"event":"finish","id":"G.full","digest":"<digest>","exit_code":0,"summary":"Два отдельных процесса","collected":1291,"parts":[{"command":"python -m pytest core","exit_code":0,"passed":970,"failed":0,"skipped":1,"deselected":5},{"command":"python -m pytest gui","exit_code":0,"passed":315,"failed":0,"skipped":0,"deselected":0}]}
+{"event":"finish","id":"G.full","digest":"<digest>","exit_code":0,"summary":"Two separate processes","collected":1291,"parts":[{"command":"python -m pytest core","exit_code":0,"passed":970,"failed":0,"skipped":1,"deselected":5},{"command":"python -m pytest gui","exit_code":0,"passed":315,"failed":0,"skipped":0,"deselected":0}]}
 ```
 
-Сверьте состав по идентификаторам тестов. Равные количества сами по себе не доказывают отсутствие перекрытий. В успешной проверке сумма passed, failed, skipped и deselected равна collected, failed и коды выхода всех частей равны нулю. При сбое фиксируйте фактические результаты уже выполненных частей с ненулевым общим кодом. Передайте в verify `"checks":["recorded"]`. Отчёт `verify-N.json` содержит историю этого снимка и журналы предыдущих исправлений этапа. Accept сверяет отчёт с сохранённым состоянием и возвращает `verify_report` и `transferred_paths`. Если локальной верификации не было, ссылка пуста.
+Compare the partitions by test ID. Equal counts alone do not rule out overlaps. For a successful check, the sums of `passed`, `failed`, `skipped` and `deselected` add up to `collected`; `failed` and all part exit codes are zero. On failure, record the actual results of the parts already run and a nonzero overall exit code. Send `"checks":["recorded"]` to `verify`. The `verify-N.json` report contains this snapshot's history and logs from the stage's previous corrections. `accept` compares the report to the saved state and returns `verify_report` and `transferred_paths`. The report reference is empty if no local verification took place.
 
-Для одиночного прогона в finish можно передать только известные счётчики passed, failed, errors, skipped и deselected. Если переданы collected или parts, применяется сверка коллекции. Поле errors учитывает ошибки pytest отдельно от падений тестов. При invalid_collection или collection_mismatch ненулевой выход и сводка сохраняются в runs, а поле collection_error объясняет, почему количества из reported_counts остались без сверки. Если код выхода равен нулю, finish возвращает ошибку, а результаты доступны в current.unvalidated_finish. Исправьте данные коллекции и повторите finish для того же start. Пока это событие открыто, verify закрыт.
+For a single run, `finish` can include just the counts you know: `passed`, `failed`, `errors`, `skipped` and `deselected`. Supplying `collected` or `parts` triggers collection reconciliation. `errors` counts pytest errors separately from test failures. On `invalid_collection` or `collection_mismatch` with a nonzero exit, `runs` retains the exit code and summary, while `collection_error` explains why `reported_counts` could not be reconciled. On a zero exit, `finish` returns an error and exposes the results in `current.unvalidated_finish`. Correct the collection data and repeat `finish` for the same `start`. Until that event is closed, `verify` is blocked.
 
-### Обновление базы перед проверкой
+### Refreshing the base before verification
 
-Если в основном проекте отдельно исправлена зависимость этапа OpenRouter в статусе awaiting_verify, вызовите `refresh-base ID` и передайте JSON через stdin.
+If a dependency of an OpenRouter stage in `awaiting_verify` was fixed separately in the main project, call `refresh-base ID` and pass JSON on stdin:
 
 ```json
-{"digest":"<прежний changes.digest из status>","paths":["src/gui/jobs.py","tests/gui/test_gui_jobs.py"],"reason":"Отдельное исправление времени жизни Qt worker"}
+{"digest":"<previous changes.digest from status>","paths":["src/gui/jobs.py","tests/gui/test_gui_jobs.py"],"reason":"Separate fix for the Qt worker lifetime"}
 ```
 
-Команда переносит указанные файлы из проекта в base и work текущего этапа и регистрирует новый digest. Вызывайте её до ручных правок снимков. Список paths должен точно совпадать с изменениями в составе копии относительно прежней базы. Поддерживаются изменённые, добавленные и удалённые файлы. Если файл уже изменён исполнителем, обновление отклоняется. Команда доступна при завершённом исполнителе и отсутствии активной проверки хоста.
+The command copies the specified project paths into the current stage's `base` and `work` and records a new digest. Call it before manually editing the snapshots. The `paths` list must exactly match changes to the files included in the copy relative to the old base. Modified, added and deleted files are supported. Refresh is rejected if the executor has already changed a listed file. The executor must have finished, with no host check active.
 
-Номер попытки и лимит исправлений сохраняются. Результаты проверок старого digest архивируются, факт обновления доступен в status.base_refreshes и в следующем отчёте verify. Выполните обязательные проверки заново на новом снимке. После verify и accept в основной проект будут перенесены только изменения исполнителя, оставшиеся в diff этапа.
+The attempt number and correction limit are preserved. Check results for the old digest are archived; `status.base_refreshes` and the next `verify` report record the refresh. Rerun required checks on the new snapshot. After `verify` and `accept`, only executor changes still present in the stage diff are transferred to the main project.

@@ -1,92 +1,94 @@
-# Измерение расходов и проверка экономии
+# Measuring usage and verifying savings
 
-В 0.1.0 не было журнала исполнения. Новые строки UTF-8 JSON добавляются в `.codex-orchestrator/stats/usage.jsonl`. Старые данные не переписываются. ID объединяет этапы одной задачи. Для отчёта группируйте по id, role и provider. Учитывайте отдельно основную модель (orchestrator/openai), штатного исполнителя (executor/openai) и внешнего исполнителя (executor/openrouter).
+[Русская версия](ru/statistics.md)
 
-| Поля | Интерпретация |
+Version 0.1.0 did not log execution. New versions append one UTF-8 JSON record per line to `.codex-orchestrator/stats/usage.jsonl` without rewriting old records. The same `id` links the stages of a task. Group reports by `id`, `role`, and `provider`. Track the main model (`orchestrator/openai`), built-in executor (`executor/openai`), and external executor (`executor/openrouter`) separately.
+
+| Fields | Interpretation |
 | --- | --- |
-| model, effort, confirmed_model, confirmed_effort | Запрос и отдельно подтверждённые параметры при наличии метаданных |
-| stage, task_type, timestamp | Номер этапа от единицы, тип задачи, время записи UTC |
-| skill_version, timeout_s | Версия оркестратора на момент запуска исполнителя и лимит времени OpenRouter в секундах |
-| launches, calls, retries, corrections | Запуски, известные вызовы модели, повторы транспорта, порядковый номер исправления в рамках этапа |
-| input_tokens, output_tokens, cached_input_tokens, reasoning_output_tokens | Количества из телеметрии. Детализацию не прибавляйте повторно к итогам |
-| provider_seconds | Суммарная длительность запросов через локальный ретранслятор при закреплённом endpoint, включая сеть и чтение потока. При прямом соединении null |
-| command_seconds, timed_commands | Сумма интервалов между получением пар событий начала и завершения команд CLI и число таких пар. Интервалы могут пересекаться |
-| http_status, cli_diagnostic | Последний HTTP-код ретранслятора или код из диагностики CLI, если доступен. Категория, код выхода и сообщение из фиксированного словаря без текста stderr |
-| cost, seconds | Доступная стоимость запроса OpenRouter в USD и время работы в секундах |
-| exit_code, result, build, tests | Код процесса, результат попытки, состояние сборки и проверок |
-| files, added, removed | Разница относительно начала этапа. Для последующих исправлений берите последнее состояние |
+| `model`, `effort`, `confirmed_model`, `confirmed_effort` | Requested settings and, separately, settings confirmed by available metadata. |
+| `stage`, `task_type`, `timestamp` | One-based stage number, task type, and time of the entry in UTC. |
+| `skill_version`, `timeout_s` | Orchestrator version at executor launch and OpenRouter time limit in seconds. |
+| `launches`, `calls`, `retries`, `corrections` | Launches, known model calls, transport retries, and the correction number within the stage. |
+| `input_tokens`, `output_tokens`, `cached_input_tokens`, `reasoning_output_tokens` | Counts from telemetry. Do not add a breakdown to a total that already includes it. |
+| `provider_seconds` | Total duration of requests through the local relay for a pinned endpoint, including network time and reading the stream. A direct connection reports `null`. |
+| `command_seconds`, `timed_commands` | Sum of the intervals between receipt of paired CLI command-start and command-completion events, and the number of such pairs. Intervals can overlap. |
+| `http_status`, `cli_diagnostic` | Last relay HTTP status or status from CLI diagnostics, if available. The diagnostic includes a category, exit code, and message from a fixed vocabulary, not raw stderr. |
+| `cost`, `seconds` | OpenRouter request cost in USD, if available, and elapsed run time in seconds. |
+| `exit_code`, `result`, `build`, `tests` | Process exit code, attempt result, build status, and test status. |
+| `files`, `added`, `removed` | Diff relative to the beginning of the stage. For successive corrections, use the latest state. |
 
-Значение null означает «Н/Д». Если Codex CLI подставил 0 для необязательной детализации токенов, скрипт консервативно сохраняет null. Клиент может скрывать стоимость, число обращений и фактическую модель. Время работы и количество запусков измеряются отдельно. Встроенный агент и основная модель получают метрики из доступных сведений клиента через report и record. Не используйте самоотчёт модели для подтверждения параметров. Не суммируйте числовые поля с пропусками как полный расход. Статус review означает готовность к проверке. Итоговую приёмку подтверждает история в state.json.
+`null` means “not available.” If Codex CLI substitutes zero for an optional token breakdown, the script conservatively records `null`. The client may omit cost, the number of calls, or the actual model. Run time and launch count are measured independently. For the built-in agent and main model, `report` and `record` capture metrics that the client makes available. Do not use a model’s self-report to confirm its settings, or present the sum of incomplete numeric fields as total usage. The `review` status means the result is ready for review, not that it has been accepted. Check the history in `state.json` for final acceptance.
 
-## Сравнение на задаче C11
+## Comparing modes on a C11 task
 
-Нужны Python 3.11+ и gcc. Из каталога дистрибутива выполните `python tests/benchmark.py prepare ../interval-01`. Укажите новый каталог. Команда создаёт четыре одинаковых проекта с TASK.md, ошибкой при переполнении таймера и тестами. Сохраните выданный хеш revision. Установите скилл во все четыре проекта одинаковой версии. Используйте отдельную новую сессию для каждого режима, одну основную модель, одинаковые effort, окружение и критерии, когда модели это допускают. Копируйте одинаковый текст из TASK.md.
+You need Python 3.11 or later and `gcc`. From the distribution directory, run `python tests/benchmark.py prepare ../interval-01`, specifying a new directory. This prepares four identical projects containing `TASK.md`, a timer-overflow bug, and tests. Save the reported `revision` hash. Install the same skill version in all four projects. Start a fresh session for each mode and use the same main model, effort, environment, and criteria where the models permit. Copy exactly the same task from `TASK.md`.
 
-| Режим | Выполнение |
+| Mode | How to run it |
 | --- | --- |
-| A | Без команды скилла и без делегирования |
-| B | `$orchestrator provider=openai model=sol --` и текст |
-| C | `$orchestrator provider=openrouter model=<точный-бесплатный-ID:free> --` и текст |
-| D | Только по явному поручению платного эксперимента, та же команда с выбранным платным ID |
+| A | No skill command and no delegation. |
+| B | `$orchestrator provider=openai model=sol --` followed by the task text. |
+| C | `$orchestrator provider=openrouter model=<exact-free-ID:free> --` followed by the task text. |
+| D | Only when a paid experiment has been explicitly requested: use the same command with the selected paid ID. |
 
-Скрипт подготовки не вызывает модели. Перед каждым запуском фиксируйте время и доступный индикатор лимита Plus. Исключите одновременные задания и переход через сброс лимита. После завершения снимите показания снова. Для каждого проекта проверьте diff и выполните `python tests/benchmark.py verify ../interval-01/A`, подставив букву режима. Проверьте, что изменён только interval.c и решение не использует 64-битные вычисления. Качество оценивайте по трём баллам, по одному за соблюдение области правок, ограничение на арифметику и прохождение тестов.
+Preparation does not call any models. Before each run, record the time and the Plus usage indicator available in the client. Avoid concurrent tasks and runs that cross a usage-window reset. Record the readings again after completion. For each project, inspect the diff and run `python tests/benchmark.py verify ../interval-01/A`, substituting the mode letter. Check that only `interval.c` changed and that the solution does not use 64-bit arithmetic. Score quality out of three: one point each for respecting the scope of edits, meeting the arithmetic restriction, and passing the tests.
 
-Запишите по строке для каждой роли через experiment из одного каталога, чтобы собирать серии вместе. Пример PowerShell для основной модели, заполните реальные значения вместо null.
+Use `experiment` to record one row per role. Run it from the same directory to keep the series together. Here is a PowerShell example for the main model; replace `null` with real values where available.
 
 ```powershell
-'{"id":"interval-01","mode":"A","revision":"<хеш>","role":"orchestrator","provider":"openai","model":null,"seconds":null,"build":null,"tests":null,"corrections":null,"quality":null,"plus_usage":null}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py experiment
+'{"id":"interval-01","mode":"A","revision":"<hash>","role":"orchestrator","provider":"openai","model":null,"seconds":null,"build":null,"tests":null,"corrections":null,"quality":null,"plus_usage":null}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py experiment
 ```
 
-Результат попадает в `.codex-orchestrator/stats/experiments.jsonl`. Сохраняйте измерения Plus в одной единице, например в процентных пунктах одного окна. Для внешней модели отдельно записывайте cost из доступных данных OpenRouter. Повторите серию несколько раз, меняя порядок режимов, и сравните медианы времени, качества, исправлений и расхода при одинаковой успешности. Доля сокращения расхода равна `100 × (A − X) / A` для положительного A. Если доступны только токены основной модели, это оценка сокращения токенов. Расход Plus требует отдельных показаний клиента. Токены OpenRouter в расход подписки не входят. При недостаточной точности измерений укажите «Н/Д».
+Results go to `.codex-orchestrator/stats/experiments.jsonl`. Record all Plus readings in the same unit: for example, percentage points in the same usage window. For an external model, record `cost` separately using available OpenRouter data. Repeat the series several times, varying the order of the modes, and compare median time, quality, corrections, and usage at the same success rate. The percentage reduction in usage is `100 × (A − X) / A` for a positive baseline A. If only main-model tokens are available, this estimates token reduction, not Plus savings. Plus usage requires separate readings from the client. OpenRouter tokens do not count as subscription usage. Report “N/A” if the readings are too imprecise.
 
-## Маршрут OpenRouter
+## OpenRouter routing
 
-С версии 0.3.0 поле `endpoint` содержит запрошенный тег OpenRouter. При его выборе `catalog_provider` и `catalog_quantization` берутся из каталога модели. Показатель `routed_requests` считает полученные HTTP-ответы, `routed_ok` — ответы HTTP 200. Один запуск CLI может включать несколько запросов. Эти показатели не подтверждают фактического поставщика и успешное завершение потока. Для сверки используйте данные генерации в OpenRouter.
+Since 0.3.0, `endpoint` holds the requested OpenRouter tag. When a tag is selected, `catalog_provider` and `catalog_quantization` come from the model catalog. `routed_requests` counts HTTP responses received; `routed_ok` counts HTTP 200 responses. A single CLI launch can make multiple requests. Neither counter confirms the actual provider or successful completion of the stream. Cross-check the corresponding generation records in OpenRouter.
 
-Поле `provider_confirmations` считает совпадения имени поставщика с метаданными OpenRouter в событиях `response.completed`. При совпадении для всех успешных HTTP-ответов в журнале появляется `confirmed_provider`. Если метаданные отсутствуют, фактический поставщик остаётся неподтверждённым. Отдельного подтверждения квантования в этих событиях нет.
+`provider_confirmations` counts matches between the provider name and OpenRouter metadata in `response.completed` events. When all successful HTTP responses have matching confirmations, the log includes `confirmed_provider`. Without this metadata, the actual provider remains unconfirmed. These events do not separately confirm quantization.
 
-## Проверка показаний
+## Verifying the readings
 
-С версии 0.2.2 catalog_model и catalog_efforts фиксируют результат проверки каталога. Поля confirmed_model и confirmed_effort остаются пустыми при отсутствии подтверждения фактического исполнения. Для прерванной попытки с outside_scope журнал содержит список нарушений.
+Since 0.2.2, `catalog_model` and `catalog_efforts` record what the catalog check found. `confirmed_model` and `confirmed_effort` remain empty unless actual execution was confirmed. For an interrupted attempt with `outside_scope`, the log lists the scope violations.
 
-В OpenRouter-режиме до запуска и после него считывается поле usage из GET /api/v1/key. key_usage_delta_usd — разница для всего ключа, а cost — отдельное поле для стоимости, если её вернул CLI. Параллельные расходы и запаздывание учёта искажают разницу. Даже нулевое изменение сразу после запуска не гарантирует бесплатность. Если показания недоступны или уменьшились, разница равна null. Для дополнительной сверки после обновления показаний запустите `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py usage`. Команда показывает только накопленный расход без ключа и не вызывает генерацию.
+In OpenRouter mode the controller reads `usage` from `GET /api/v1/key` before and after the run. `key_usage_delta_usd` is the difference for the *entire key*. The separate `cost` field holds the cost returned by the CLI, if any. Concurrent spending and reporting delays can skew the difference. Even a zero change immediately after the run does not prove that the run was free. If readings are unavailable or decrease, the delta is `null`. To cross-check once the readings have updated, run `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py usage`. This displays only cumulative spend, does not print the key, and makes no generation request.
 
-`commands` и `successful_commands` считают завершённые команды CLI и команды с кодом 0. `check_results` в метриках `run` и журнале содержит отдельные результаты распознанных сборок и тестов. `command_index` задаёт номер завершённой команды от единицы, `tool` указывает инструмент. Журнал сохраняет метаданные проверки. Полную команду ищите в отчёте исполнителя.
+`commands` counts completed CLI commands; `successful_commands` counts those that exited with code zero. In `run` metrics and the log, `check_results` gives individual results for recognized builds and tests. `command_index` is the one-based index among completed commands, and `tool` identifies the tool. The log stores check metadata. For the full command, see the executor’s report.
 
-`build_evidence` и `test_evidence` подтверждают заявление `passed`, когда все последние результаты распознанных команд соответствующего типа успешны. Повтор той же команды оставляет прежнюю запись с `superseded_by`. Успех другой команды сохраняется отдельно. Если доступен общий код выхода цепочки команд или код неизвестен, результат имеет статус `unverified`. Для запуска нескольких проверок используйте отдельные вызовы инструмента. Поддерживаются пути к `python.exe` и `pytest.exe`, в том числе вызовы PowerShell через `&`.
+`build_evidence` and `test_evidence` support a claim of `passed` only if the latest results for all recognized commands of that type are successful. Rerunning the same command leaves the earlier record in place with `superseded_by` set. A different successful command is recorded separately. If only a combined exit code for a command chain is available, or if the exit code is unknown, the status is `unverified`. Use separate tool calls for separate checks. Paths to `python.exe` and `pytest.exe` are supported, including PowerShell invocation with `&`.
 
-В PowerShell задайте переменные окружения перед проверкой. Завершите вызов самой проверкой или сразу передайте её код через `exit $LASTEXITCODE`. В `exit_code` попадает код, который CLI вернул для этой проверки. Для неоднозначного вызова `exit_code` остаётся пустым, а `command_exit_code` показывает результат всей команды.
+In PowerShell, set environment variables before the check. Make the check the last command, or immediately propagate its exit code with `exit $LASTEXITCODE`. `exit_code` records the code the CLI returned for that check. For an ambiguous invocation, `exit_code` stays empty and `command_exit_code` reports the result of the entire command.
 
-При неподтверждённом `passed` статус проверки становится `unverified`. Причины доступны через `run` и `status ID` в `report.check_diagnostics`, а также в журнале в поле `check_diagnostics`. Каждое поле `tests` или `build` содержит список причин.
+An unsupported claim of `passed` is downgraded to `unverified`. The reasons are available in `report.check_diagnostics` from `run` and `status ID`, and in the log’s `check_diagnostics` field. Each `tests` or `build` entry contains a list of reasons.
 
-| Причина | Что проверить |
+| Reason | What to check |
 | --- | --- |
-| `no_completed_commands` | CLI не передал ни одной завершённой команды. |
-| `no_matching_command` | Команды есть, но среди них не распознана нужная проверка. В `metrics.command_diagnostics` код `ambiguous_shell_arguments` указывает на номер команды с неразобранными аргументами оболочки. |
-| `unresolved_executable` | Путь к программе вычисляется во время исполнения. Укажите его явно. |
-| `combined_command` | Несколько проверок, конвейер или другая команда после проверки. Выполните проверку отдельно. |
-| `missing_exit_code` | CLI не передал целочисленный код выхода. |
-| `nonzero_exit`, `failure_in_output` | Проверьте код выхода и сообщения об ошибке. |
-| `windows_msys_access_denied`, `windows_executable_incompatible` | Проверьте доступ Git Bash или совместимость исполняемого файла с Windows. |
+| `no_completed_commands` | The CLI did not report any completed commands. |
+| `no_matching_command` | Commands were reported, but the relevant check was not recognized. In `metrics.command_diagnostics`, `ambiguous_shell_arguments` identifies the index of a command whose shell arguments could not be parsed. |
+| `unresolved_executable` | The executable path is computed at run time. Specify it explicitly. |
+| `combined_command` | Multiple checks, a pipeline, or another command after the check. Run the check separately. |
+| `missing_exit_code` | The CLI did not report an integer exit code. |
+| `nonzero_exit`, `failure_in_output` | Check the exit code and error messages. |
+| `windows_msys_access_denied`, `windows_executable_incompatible` | Check access to Git Bash or the executable’s compatibility with Windows, respectively. |
 
-При тайм-ауте в журнал попадают доступные события завершённых команд. Эти данные помогают выбрать проверки для повтора. Для приёмки прерванного этапа требуется независимое ревью. Текущую версию установленного скрипта можно сверить командой `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py --version`. Обновление сохраняет прежние записи журнала.
+After a timeout, the log includes any available events for completed commands; use these to decide which checks to rerun. Accepting an interrupted stage requires independent review. To check the installed script version, run `python -I -B .agents/skills/orchestrator/scripts/orchestrator.py --version`. Updating preserves previous log entries.
 
-## Текущая попытка OpenRouter
+## Current OpenRouter attempt
 
-В progress.json поле updated_at показывает время последней записи. summary_updated_at — момент, когда скрипт впервые заметил новую версию текста отчёта. Повторное сохранение того же текста и перенос его в следующую попытку не меняют эту отметку. До первой заметки значение пустое.
+In `progress.json`, `updated_at` is the time of the last write. `summary_updated_at` is when the script first saw a new version of the report text. Resaving the same text or carrying it forward to the next attempt does not advance this timestamp. It is empty until the first note.
 
-Фаза phase принимает значения catalog, cli, provider, command, retry_wait и finished. last_cli_event_at фиксирует последнее событие JSONL. Для закреплённого маршрута last_request_at и last_response_at показывают начало последнего запроса и последнюю активность входящего потока. routed_requests считает полученные HTTP-ответы, routed_ok — ответы 200, provider_confirmations — подтверждения поставщика. provider_seconds суммирует завершённые интервалы запросов. При прямом соединении без ретранслятора эти показатели недоступны. command_seconds и timed_commands относятся к завершённым парам событий команд. Отсутствие свежих событий само по себе не позволяет определить причину задержки.
+`phase` can be `catalog`, `cli`, `provider`, `command`, `retry_wait`, or `finished`. `last_cli_event_at` records the last JSONL event. For a pinned route, `last_request_at` records the start of the latest request and `last_response_at` the most recent incoming stream activity. `routed_requests` counts HTTP responses received, `routed_ok` counts HTTP 200 responses, and `provider_confirmations` counts provider confirmations. `provider_seconds` sums completed request intervals. With a direct connection and no relay, these relay metrics are unavailable. `command_seconds` and `timed_commands` refer to completed pairs of command events. A lack of recent events does not by itself establish the cause of a delay.
 
-Поле command_failures группирует завершённые команды с ненулевым или отсутствующим кодом выхода, включая неудачные попытки до успешного повтора. Для каждой команды выбирается одна категория по признакам в выводе, коду и типу проверки. Это диагностическая подсказка. Сырые сообщения и команды в статистику не попадают.
+`command_failures` groups completed commands with nonzero or missing exit codes, including failed attempts before a successful retry. One diagnostic category is selected for each command based on output patterns, exit code, and check type. Treat it as a clue. Statistics do not include raw messages or command text.
 
-### Диагностика с версии 0.10.0
+### Diagnostics since 0.10.0
 
-В `progress.json` и промежуточном отчёте поле cli_started отмечает создание процесса. Для закреплённого маршрута provider_request_started отмечает начало первого обращения реле. При прямом соединении начало запроса неизвестно. В activity промежуточного отчёта сохраняются технические счётчики даже без заметок.
+In `progress.json` and the interim report, `cli_started` indicates that the process was created. For a pinned route, `provider_request_started` indicates that the relay started its first request. With a direct connection the request start is unknown. The interim report’s `activity` retains technical counters even when there are no notes.
 
-Для реле requests_started считает начатые запросы. responses_completed считает HTTP 200 с событием response.completed, responses_failed учитывает прочие HTTP-статусы, responses_interrupted показывает запросы без заголовков и оборванные потоки HTTP 200. confirmation_coverage сопоставляет подтверждения, завершённые потоки и HTTP 200. Если у части ответов нет подтверждения, не распространяйте имя поставщика на них. В relay_error доступны request_index, phase, reason и http_status конкретного запроса. До заголовков статус пуст. last_ok_status относится к последнему HTTP 200. Ответ локального реле для CLI может отличаться от статуса провайдера. Сверяйте cli_diagnostic отдельно. Общий timeout виден в result. provider_seconds включает незавершённый интервал до остановки реле. Суммарное время команд может перекрываться со временем запросов.
+For the relay, `requests_started` counts requests started. `responses_completed` counts HTTP 200 responses with a `response.completed` event; `responses_failed` counts other HTTP statuses; `responses_interrupted` counts requests that received no headers and interrupted HTTP 200 streams. `confirmation_coverage` compares confirmations, completed streams, and HTTP 200 responses. If only some responses have confirmations, do not attribute the others to the same provider. `relay_error` gives the `request_index`, `phase`, `reason`, and `http_status` of a specific request. The status is empty before headers arrive. `last_ok_status` refers to the last HTTP 200 response. The local relay can return a different status to the CLI than it received from the provider. Check `cli_diagnostic` separately. An overall `timeout` appears in `result`. `provider_seconds` includes the unfinished interval up to relay shutdown. Total command time can overlap request time.
 
-Возраст записи summary_age_s меняется по содержанию. При часовом лимите checkpoint_overdue появляется через 90 секунд без новой заметки, checkpoint_stale — через 300 секунд без обновления. Проверка выполняется при сохранении снимка. Для коротких запусков пороги ограничены пятой частью лимита. Нечитаемая, слишком большая или содержащая ключ заметка помечается checkpoint_invalid. Сохраняются последняя безопасная запись и доступные отметки. Время на завершение составляет 10% лимита, от 1 до 300 секунд. Исполнитель получает сроки UTC. На закреплённом маршруте реле добавляет напоминание к следующим запросам. Ожидающий ответ может выйти за лимит. При partial_work этап остаётся blocked до независимой проверки или исправления.
+`summary_age_s` measures the age of the note’s *content*. With a one-hour time limit, `checkpoint_overdue` appears after 90 seconds without a new note and `checkpoint_stale` after 300 seconds without an update. The check runs when a snapshot is saved. For short runs the thresholds are capped at one fifth of the time limit. An unreadable or oversized note, or one containing a key, is marked `checkpoint_invalid`. The last safe note and available checkmarks are retained. The time reserved for wrapping up is 10% of the limit, bounded to 1–300 seconds. The executor gets UTC deadlines. On a pinned route the relay adds reminders to subsequent requests. A pending response may run past the limit. With `partial_work`, the stage stays `blocked` pending independent verification or correction.
 
-Повторные точные совпадения команд учитываются в repeated_commands. max_consecutive_repeats показывает длину наибольшей серии. Пять одинаковых вызовов подряд дают possible_command_loop. Это повод проверить ход работы. shell_shapes показывает форму неоднозначных аргументов без их текста.
+`repeated_commands` counts exact command repeats; `max_consecutive_repeats` gives the length of the longest run. Five identical calls in a row flag `possible_command_loop`. This is a reason to check progress. `shell_shapes` describes the shape of ambiguous arguments without exposing their text.
 
-При invalid_progress в status и progress.json сохраняется interruption_detail. В usage.jsonl доступны result и detail. Поле position показывает первое расхождение, expected — ожидаемый номер пункта, saved_done — сохранённые отметки. В received_done попадают не более 32 элементов только в виде небольших целых чисел. Остальные значения заменяются null. received_count хранит длину исходного списка. Если был прислан другой тип, reason содержит expected_list. Снимок остаётся доступен через review для независимой проверки.
+For `invalid_progress`, `status` and `progress.json` retain `interruption_detail`. The `usage.jsonl` log includes `result` and `detail`. `position` identifies the first mismatch, `expected` gives the expected item number, and `saved_done` contains the saved checkmarks. `received_done` includes up to 32 entries: small integers are preserved and other values replaced with `null`. `received_count` records the length of the original list. If the supplied value was not a list, `reason` is `expected_list`. The snapshot remains available for independent inspection through `review`.

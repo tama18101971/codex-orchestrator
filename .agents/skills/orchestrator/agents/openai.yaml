@@ -1,6 +1,6 @@
 interface:
-  display_name: "Оркестратор"
-  short_description: "Исполнитель Codex или OpenRouter, план и проверка этапов"
+  display_name: "Orchestrator"
+  short_description: "Delegate to Codex or OpenRouter, plan stages, and verify changes"
 
 policy:
   allow_implicit_invocation: false

@@ -1,37 +1,39 @@
-# OpenRouter в Codex Orchestrator
+# OpenRouter in Codex Orchestrator
 
-## Настройка
+[Русская версия](ru/openrouter.md)
 
-Нужны Git, Python 3.11+ и исполняемый Codex CLI с поддержкой `--no-daemon`, `--ignore-user-config`, `--no-subagents`, `--strict-config`, именованных разрешений и JSONL. Проверено на Windows 11 с Codex Desktop 26.1215.2850.0 и codex-cli 0.179.0-alpha.5.1. Проверьте `codex --version`, `codex --help` и `codex exec --help`. Для Windows нужен codex.exe в PATH, оболочки .cmd и .bat не используются.
+## Setup
 
-1. Создайте ключ в [OpenRouter](https://openrouter.ai/settings/keys). Храните его только в переменной окружения OPENROUTER_API_KEY. Не отправляйте значение в чат. Не записывайте его в .env, конфигурацию проекта или текст команды.
-2. В Windows откройте «Изменение переменных среды текущего пользователя», добавьте переменную с указанным именем, полностью закройте и заново откройте Codex Desktop. Если нужен ключ только на время сессии, в PowerShell 7 используйте `$env:OPENROUTER_API_KEY = Read-Host -MaskInput` и запустите клиент из этой оболочки. Для Bash используйте `read -rs OPENROUTER_API_KEY`, затем `export OPENROUTER_API_KEY` и запустите клиент из той же оболочки.
-3. Проверьте в окружении, запускающем скрипт, только доступность переменной. В PowerShell команда `[bool]$env:OPENROUTER_API_KEY` должна вернуть True. В Bash используйте `test -n "$OPENROUTER_API_KEY"`. Если родительский клиент фильтрует ключи, скрипт вернёт missing_key. Не отключайте фильтры для всех команд и не вставляйте ключ в prompt.
-4. Установите скилл в целевой проект и откройте новую сессию. Пример запуска с явным effort приведён в [описании команд](usage.md). Выбор платного ID разрешает работу до конца данной задачи. Для проверки используйте отдельный проект без конфиденциальных данных.
+You need Git, Python 3.11 or later, and a Codex CLI executable that supports `--no-daemon`, `--ignore-user-config`, `--no-subagents`, `--strict-config`, named permission profiles, and JSONL. The configuration was tested on Windows 11 with Codex Desktop 26.1215.2850.0 and codex-cli 0.179.0-alpha.5.1. Check `codex --version`, `codex --help`, and `codex exec --help`. On Windows, `codex.exe` must be on `PATH`; the orchestrator does not use `.cmd` or `.bat` wrappers.
 
-## Выбор endpoint
+1. Create a key in [OpenRouter](https://openrouter.ai/settings/keys). Store it only in the `OPENROUTER_API_KEY` environment variable. Do not send the value in chat or put it in a `.env` file, project configuration, or command text.
+2. On Windows, open **Edit environment variables for your account**, add the variable, then fully quit and reopen Codex Desktop. For a session-only key in PowerShell 7, run `$env:OPENROUTER_API_KEY = Read-Host -MaskInput` and start the client from that shell. In Bash, use `read -rs OPENROUTER_API_KEY`, then `export OPENROUTER_API_KEY`, and start the client from the same shell.
+3. In the environment that runs the script, check only whether the variable is present. In PowerShell, `[bool]$env:OPENROUTER_API_KEY` should return `True`. In Bash, use `test -n "$OPENROUTER_API_KEY"`. If the parent client filters out API keys, the script returns `missing_key`. Do not disable filtering for all commands or paste the key into a prompt.
+4. Install the skill in the target project and open a new session. See the [command guide](usage.md) for a run with explicit effort. Selecting a paid model ID authorizes its use through the end of this task. Use a separate project without confidential data for testing.
 
-Чтобы закрепить поставщика для всех запросов задания, укажите один точный `tag` из [каталога маршрутов GLM-5.3-Flash](https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints) или аналогичного каталога нужной модели. Для конкретного варианта используйте полный тег с суффиксом. Базовое имя поставщика может охватывать несколько вариантов по [правилам OpenRouter](https://openrouter.ai/docs/guides/routing/provider-selection).
+## Choosing an endpoint
+
+To pin a provider for every request in a task, specify one exact `tag` from the [GLM-5.3-Flash endpoint catalog](https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints) or the corresponding catalog for your model. Include the suffix to select a specific variant. Under [OpenRouter’s routing rules](https://openrouter.ai/docs/guides/routing/provider-selection), a provider’s base name can cover multiple variants.
 
 ```text
-$orchestrator provider=openrouter model=z-ai/glm-5.3-flash endpoint=crusoe/fp4 effort=low -- Изучи README.md
+$orchestrator provider=openrouter model=z-ai/glm-5.3-flash endpoint=crusoe/fp4 effort=low -- Read README.md
 ```
 
-Для проверки модели, тега и effort без генерации выполните из корня проекта в PowerShell
+To check the model, tag, and effort without generating a response, run this from the project root in PowerShell:
 
 ```powershell
 '{"model":"z-ai/glm-5.3-flash","endpoint":"crusoe/fp4","effort":"low"}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py check
 ```
 
-Перед запуском скрипт сверяет точный тег, статус в каталоге, поддержку инструментов и запрошенного reasoning. Для `:free` дополнительно проверяет нулевую цену входа и выхода. При `endpoint_unavailable` поле `detail` перечисляет активные теги модели. Доступ для конкретного аккаунта и успешный вызов каталог не гарантирует.
+Before a run, the script checks the exact tag, catalog status, tool support, and requested reasoning level. For `:free` models it also checks that input and output prices are zero. On `endpoint_unavailable`, the `detail` field lists the model’s active tags. A catalog entry does not guarantee access for a specific account or a successful call.
 
-При заданном endpoint скрипт на время запуска открывает локальный обработчик Responses на случайном порту 127.0.0.1. CLI получает временный токен. Обработчик принимает только запросы к выбранной модели и отправляет их по HTTPS на фиксированный адрес OpenRouter с настоящим ключом. В каждый запрос, включая продолжение после инструментов, добавляется `"provider":{"only":["crusoe/fp4"],"order":["crusoe/fp4"],"allow_fallbacks":false}` с указанным тегом. Перенаправления запрещены. Если открыть локальный порт нельзя, запуск завершится ошибкой. При `endpoint_mismatch` получены метаданные другого поставщика. При `endpoint_unconfirmed` отсутствует успешный HTTP-ответ через обработчик.
+With an endpoint set, the script opens a local Responses relay on a random port on `127.0.0.1` for the duration of the run. The CLI gets a temporary token. The relay accepts requests only for the selected model and forwards them over HTTPS to a fixed OpenRouter address using the real key. It adds `"provider":{"only":["crusoe/fp4"],"order":["crusoe/fp4"],"allow_fallbacks":false}`, substituting the selected tag, to every request, including continuations after tool calls. Redirects are disabled. The run fails if the local port cannot be opened. `endpoint_mismatch` means metadata identified a different provider. `endpoint_unconfirmed` means the relay received no successful HTTP response.
 
-Тег сохраняется в плане, `status` и [статистике](statistics.md). При исправлении или продолжении плана повторять его не нужно. Чтобы закрепить маршрут впервые или сменить поставщика той же модели, [продолжите план](usage.md#от-задания-до-приёмки) с явным `endpoint`. Скрипт проверит тег по каталогу перед сохранением и ещё раз перед запуском. Предыдущие записи статистики сохраняют маршрут соответствующей попытки.
+The tag is stored in the plan, `status`, and [statistics](statistics.md); you do not need to repeat it when correcting or resuming a plan. To pin a route for the first time or change providers for the same model, [resume the plan](usage.md#from-task-to-acceptance) with an explicit `endpoint`. The script checks the tag against the catalog before saving it and again before launch. Earlier statistics entries retain the route used for each attempt.
 
-## Что запускается без endpoint
+## What runs without an endpoint
 
-Изолированный процесс получает эквивалент следующих настроек через локальные параметры CLI. Этот пример предназначен для сверки. Глобальный config.toml и авторизация ChatGPT не требуют изменений.
+The isolated process gets the equivalent of the configuration below through per-run CLI settings. This is a reference, not a change to make to your global `config.toml` or ChatGPT authentication.
 
 ```toml
 model_provider = "openrouter"
@@ -45,72 +47,72 @@ request_max_retries = 0
 stream_max_retries = 0
 ```
 
-CLI читает задание через stdin, получает точный ID через -m и передаёт поток событий через --json. Создаётся временное окружение со своим каталогом конфигурации, без пользовательского профиля, MCP, плагинов, уведомлений и родительского чата. Внешняя модель получает собственные системные инструкции CLI. Ключ доступен процессу CLI, команды исполнителя запускаются без него. Вывод дочернего процесса обрабатывается в памяти. В журнал не записываются сырой stdout, stderr и тексты заданий.
+The CLI reads the assignment from stdin, receives the exact model ID through `-m`, and emits an event stream through `--json`. A temporary environment uses its own configuration directory, without the user profile, MCP, plugins, notifications, or parent chat. The external model receives the CLI’s own system instructions. The key is available to the CLI process, not to the commands run by the executor. Child-process output is handled in memory. Raw stdout, stderr, and task text are not written to the log.
 
-Права команд включают минимальные системные пути и временную рабочую область. В Windows используется MXC. Без подходящей песочницы запуск прекращается. Доступ к сети требуется управляющему процессу для каталога и самому CLI для модели. Сеть для команд исполнителя отключена. В Windows запускайте управляющий скрипт с хоста с разрешения клиента. Перед этим проверьте происхождение скриптов и пути к Python и codex.exe. Оркестратор отклоняет codex.exe из рабочего проекта.
+Command permissions cover the minimum required system paths and the temporary workspace. Windows uses MXC. The run stops if a suitable sandbox is unavailable. The controller needs network access to the catalog, and the CLI needs it to reach the model; executor commands have no network access. On Windows, run the controller on the host with the client’s permission. First verify the provenance of the scripts and the paths to Python and `codex.exe`. The orchestrator rejects a `codex.exe` located inside the working project.
 
-### Проверка запуска MXC
+### Checking MXC startup
 
-Каждый Windows-запуск OpenRouter проверяет профиль worker до обращения к API, создания снимка и увеличения номера попытки. Скрипт запускает системный cmd.exe с отключённым AutoRun в пустой временной рабочей области через `codex sandbox`. Ожидаются нулевой код выхода и случайная контрольная строка. Проба использует общие с исполнителем правила файловой системы и сети. Она не читает содержимое проекта, не получает ключ и не проверяет работоспособность внешнего провайдера.
+Every Windows OpenRouter run checks the worker profile before contacting the API, creating a snapshot, or incrementing the attempt number. The script runs the system `cmd.exe` with AutoRun disabled through `codex sandbox` in an empty temporary workspace. It expects exit code zero and a random marker string. The probe uses the worker’s filesystem and network rules. It does not read project contents, receive the key, or verify the external provider.
 
-Для диагностики без запуска модели выполните из корня проекта
+To diagnose the sandbox without running a model, run this from the project root:
 
 ```powershell
 python -I -B .agents/skills/orchestrator/scripts/orchestrator.py probe
 ```
 
-Укажите `probe ID` для учёта readonly из плана. Повторите параметры `--tool-dir` предстоящего запуска. Лимит пробы — 20 секунд, меньший `--timeout` сокращает его. На других ОС возвращается `not_applicable`.
+Use `probe ID` to honor the plan’s `readonly` setting. Repeat the `--tool-dir` arguments planned for the run. The probe timeout is 20 seconds; a smaller `--timeout` shortens it. Other operating systems return `not_applicable`.
 
-При отказе пробы внутри run смотрите `detail.source=mxc_probe` и `detail.reason`. В usage.jsonl появятся `sandbox_probe=failed` и `launches=0`. Предыдущий статус плана и снимок сохраняются. После успешной диагностики можно запустить тот же этап без fix.
+If the probe fails during `run`, inspect `detail.source=mxc_probe` and `detail.reason`. The `usage.jsonl` entry records `sandbox_probe=failed` and `launches=0`. The previous plan status and snapshot are preserved. Once the probe succeeds, you can run the same stage without `fix`.
 
-- `mxc_0x800706d9` означает, что Windows вернула HRESULT 0x800706D9. Такое возможно при вложенной изоляции. Сравните результат с пробой на хосте.
-- `mxc_service_unavailable` указывает на ошибку доступа к службе изоляции. Проверьте её доступность на хосте.
-- `mxc_probe_timeout`, `mxc_launch_failed`, `mxc_environment_failed` и `mxc_probe_failed` обозначают тайм-аут, ошибку запуска процесса, сбой создания среды и прочие ошибки проверки соответственно.
+- `mxc_0x800706d9` means Windows returned HRESULT `0x800706D9`. This can happen under nested isolation. Compare it with the result of a probe on the host.
+- `mxc_service_unavailable` indicates a failure to access the isolation service. Check whether it is available on the host.
+- `mxc_probe_timeout`, `mxc_launch_failed`, `mxc_environment_failed`, and `mxc_probe_failed` indicate a timeout, a process launch failure, failure to create the environment, and another probe failure, respectively.
 
-При отказе на хосте остановитесь. Скрипт не повышает свои права и не переключает механизм изоляции. Если ошибка возникла уже после старта исполнителя, проверьте status и diff до решения о повторе.
+If the host probe fails, stop. The script does not elevate its privileges or change isolation mechanisms. If an error occurred after the executor started, check the status and diff before deciding whether to retry.
 
-### Инструменты
+### Toolchains
 
-Для PlatformIO, ESP32 и CH32V003 заранее подготовьте зависимости. При необходимости оркестратор может добавить к run повторяемый аргумент `--tool-dir <каталог>` для чтения конкретного установленного SDK или компилятора. Указывайте только проверенные каталоги инструментов без секретов. Если проект требует отдельного кеша сборки, задайте его внутри временной копии в .pio или build в задании исполнителя. Прошивка устройств в проверку не входит.
+Prepare dependencies for PlatformIO, ESP32, and CH32V003 in advance. If needed, the orchestrator can pass the repeatable `--tool-dir <directory>` argument to `run` to grant read access to a specific installed SDK or compiler. Specify only trusted tool directories that contain no secrets. If the project needs a separate build cache, ask the executor to place it under `.pio` or `build` inside the temporary copy. These checks do not include flashing devices.
 
-## Модели и effort
+## Models and effort
 
-В [публичном каталоге](https://openrouter.ai/api/v1/models) проверяются точное совпадение ID, tools, контекст, максимальный вывод и признаки структурированного ответа. Размер окна передаётся CLI, окончательные ограничения вывода определяет сервер. Задание ограничено 64 КиБ и дополнительно размером контекста в качестве консервативного байтового порога. Это не измерение токенов. Если CLI предупреждает о fallback metadata, речь идёт о локальных метаданных. Скрипт не выбирает другую модель.
+The script checks the [public catalog](https://openrouter.ai/api/v1/models) for an exact ID, tool support, context size, maximum output, and indicators of structured-response support. The context window is passed to the CLI; the server determines the effective output limits. The assignment is capped at 64 KiB and also limited by the context size, conservatively treated as a byte threshold. This is not a token count. A CLI warning about fallback metadata concerns local metadata. The script does not select a different model.
 
-Поле reasoning.supported_efforts со списком разрешает перечисленные уровни из набора CLI. При null допускаются поддерживаемые шлюзом и CLI уровни. При отсутствии поля или пустом списке явный выбор недоступен. mandatory исключает none. Без effort скрипт не передаёт model_reasoning_effort. Неподдерживаемое значение вызывает unsupported_effort с вариантами в detail. [Правила reasoning](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) и [настройки Codex](https://learn.chatgpt.com/docs/config-file/config-reference).
+When `reasoning.supported_efforts` is a list, only listed levels that the CLI supports are allowed. A value of `null` permits levels supported by both the gateway and the CLI. If the field is missing or the list is empty, effort cannot be selected explicitly. `mandatory` rules out `none`. If you omit `effort`, the script does not pass `model_reasoning_effort`. An unsupported value produces `unsupported_effort` with the alternatives in `detail`. See the [OpenRouter reasoning guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) and [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 
-Бесплатный ID должен присутствовать в каталоге целиком с нулевой ценой входа и выхода. На момент аудита qwen/qwen3-coder:free отсутствовал, deepseek/deepseek-v3.2 был доступен без выбора усилия. Список меняется. Возможность обработки всего набора инструментов CLI проверяется только на конкретном вызове. API может отклонить неподдерживаемые инструменты или параметры. [Responses API](https://openrouter.ai/docs/api_reference/responses/overview) и [варианты :free](https://openrouter.ai/docs/guides/routing/model-variants/free).
+A free ID must appear in full in the catalog with zero input and output prices. At the time of the audit, `qwen/qwen3-coder:free` was absent and `deepseek/deepseek-v3.2` was available without effort selection. The list changes. Only an actual call tests whether the model handles the CLI’s complete tool set. The API may reject unsupported tools or parameters. See the [Responses API](https://openrouter.ai/docs/api_reference/responses/overview) and the [guide to `:free` variants](https://openrouter.ai/docs/guides/routing/model-variants/free).
 
-## Проверка без платных запросов
+## Testing without paid requests
 
-Из корня дистрибутива выполните `python -B tests/test_runtime.py`, затем `python -B tests/cli_loopback.py`. Второй тест требует доступа к 127.0.0.1 и рабочей песочницы. Он использует фиктивную переменную, собственный HTTP-сервер и реальный CLI. Проверяются точный ID, effort, отсутствие ключа у инструментов, выполнение команд, ответ, изоляция исходного проекта и приёмка.
+From the distribution root, run `python -B tests/test_runtime.py`, then `python -B tests/cli_loopback.py`. The latter requires access to `127.0.0.1` and a working sandbox. It uses a dummy key, its own HTTP server, and the real CLI. It checks the exact ID, effort, absence of the key from tool environments, command execution, the response, isolation of the source project, and acceptance.
 
-Для реальной проверки откройте отдельный тестовый проект с README.md. Подберите точный ID с суффиксом :free и tools. Сначала проверьте его без генерации в PowerShell.
+For a live check, open a separate test project containing `README.md`. Select an exact ID with the `:free` suffix and tool support. First check it without generation in PowerShell:
 
 ```powershell
 '{"model":"recursive/flint-v1.1:free"}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py check
 ```
 
-Если доступны уровни, добавьте один из efforts. Затем вызовите в Codex, заменив ID при необходимости.
+If effort levels are available, add one of them. Then invoke the skill in Codex, replacing the ID if necessary:
 
 ```text
-$orchestrator provider=openrouter model=recursive/flint-v1.1:free iterations=1 -- Изучи README.md и создай только SUMMARY.md из трёх строк. Проверь число строк.
+$orchestrator provider=openrouter model=recursive/flint-v1.1:free iterations=1 -- Read README.md and create only a three-line SUMMARY.md. Verify the line count.
 ```
 
-Сверьте diff, журнал и активность OpenRouter. Проверьте точную модель и отсутствие списаний. При отказе остановитесь без подстановки платного ID. Для штатного варианта повторите задачу на свежей копии с `$orchestrator luna` и сверьте параметры дочерней сессии в клиенте.
+Compare the diff, the log, and OpenRouter activity. Verify the exact model and check for charges. If the call fails, stop without substituting a paid ID. To compare the built-in executor, repeat the task in a fresh copy with `$orchestrator luna` and check the child session’s parameters in the client.
 
-## Ошибки
+## Errors
 
-При `network` поле `detail` показывает источник (`catalog`, `relay` или `cli`) и категорию причины (`dns`, `timeout`, `refused`, `disconnected`, `tls`, `request_failed`). Для CLI дополнительно видны код выхода и `partial` — были ли события работы инструментов или ответ модели. Данные доступны также через `status ID` в `interruption_detail`. Текст исключения и сырой вывод CLI не сохраняются. Перед повтором проверьте [сохранённую работу](usage.md).
+For `network`, the `detail` field reports the source (`catalog`, `relay`, or `cli`) and reason (`dns`, `timeout`, `refused`, `disconnected`, `tls`, or `request_failed`). For the CLI, it also reports the exit code and `partial`: whether any tool activity or model response occurred. These details are also available in `interruption_detail` from `status ID`. Neither exception text nor raw CLI output is saved. Inspect the [saved work](usage.md) before retrying.
 
-При invalid_key проверьте переменную, при quota — доступные лимиты, при model_unavailable и tools_unavailable — каталог. При incompatible проверьте поддержку Responses и функций CLI. Для rate_limit, overloaded и временных сетевых сбоев допускается до двух повторов с задержкой и учётом Retry-After, если он доступен. После инструментальных действий или изменения копии автоматический повтор запрещён. Тайм-аут запуска по умолчанию 3600 секунд, меняется через `run ID --timeout 900`. Отмена через Ctrl+C завершает процесс и сохраняет доступный прогресс. При принудительном завершении самого управляющего процесса может остаться блокировка, сверяйте её перед повторным запуском.
+For `invalid_key`, check the environment variable; for `quota`, check the available limits; for `model_unavailable` or `tools_unavailable`, check the catalog. For `incompatible`, verify Responses and CLI feature support. For `rate_limit`, `overloaded`, and transient network failures, up to two delayed retries are allowed, taking `Retry-After` into account when available. There is no automatic retry after tool actions or changes to the working copy. A run times out after 3,600 seconds by default; change it with `run ID --timeout 900`. Ctrl+C terminates the process and preserves available progress. Forcibly terminating the controller itself can leave a lock; check its status before running again.
 
-При invalid_report, invalid_checklist, outside_scope, project_changed и review_changed проверьте план, сохранённый снимок и изменения проекта до продолжения. Не переносите автоматически отклонённую копию. При ошибке sandbox проверьте [поддержку Windows MXC](https://learn.chatgpt.com/docs/windows/windows-sandbox). Понижения уровня изоляции нет.
+For `invalid_report`, `invalid_checklist`, `outside_scope`, `project_changed`, and `review_changed`, inspect the plan, saved snapshot, and project changes before resuming. Do not automatically copy back a rejected snapshot. For `sandbox` errors, check [Windows MXC support](https://learn.chatgpt.com/docs/windows/windows-sandbox). The script does not fall back to weaker isolation.
 
-## Обновление 0.2.1
+## Changes in 0.2.1
 
-Исполнитель может добавить пояснение и ограждение Markdown вокруг одного объекта отчёта. Отсутствие подходящего объекта или несколько отчётов приводят к invalid_report. Если ожидались изменения, пустая разница блокирует приёмку. Для чистого анализа или проверки без правок задайте пустой scope. Сверяйте метрики с результатами, особенно при сложных составных командах.
+The executor may add explanatory text and a Markdown code fence around a single report object. A missing matching object or multiple reports produce `invalid_report`. If changes were expected, an empty diff blocks acceptance. For analysis or verification without edits, specify an empty `scope`. Cross-check metrics against results, especially for compound commands.
 
-В Windows в PATH команд добавляются пути действующего Python и указанных инструментов. Для обычной установки PlatformIO с penv и platforms укажите корень через --tool-dir. Для чтения разрешаются penv, python3, packages и platforms. В режиме записи отдельно разрешены packages.lock и platforms.lock. Локальные данные PlatformIO помещаются в .pio/core временной копии. SDK и библиотеки должны быть установлены заранее. Для воспроизведения проверки на Windows укажите переменную TEST_PIO_ROOT с путём такого SDK и запустите `python -B tests/cli_loopback.py`. Тест проверит Python, сборку genericCH32V003F4P6 и существование firmware.bin, используя только локальный тестовый сервер.
+On Windows, the active Python and specified tool directories are added to the `PATH` for commands. For a standard PlatformIO installation with `penv` and `platforms`, specify its root with `--tool-dir`. Read access covers `penv`, `python3`, `packages`, and `platforms`. Write mode additionally permits `packages.lock` and `platforms.lock`. Local PlatformIO data goes in `.pio/core` inside the temporary copy. SDKs and libraries must already be installed. To reproduce the check on Windows, set `TEST_PIO_ROOT` to the path to such an SDK and run `python -B tests/cli_loopback.py`. Using only the local test server, the test checks Python, builds `genericCH32V003F4P6`, and checks that `firmware.bin` exists.
 
-В испытании на Windows 11 установленный xtensa-esp32-elf-g++.exe не запустился в MXC из-за ошибки перемещения DLL. Контрольная сборка esp32dev на хосте прошла. Для сборки внутри MXC требуется совместимый компилятор. При windows_executable_incompatible проверьте запуск компилятора с --version в той же среде. Не отключайте изоляцию.
+In a Windows 11 test, the installed `xtensa-esp32-elf-g++.exe` failed to start inside MXC because of a DLL relocation error. A control build of `esp32dev` on the host passed. Building inside MXC requires a compatible compiler. If you see `windows_executable_incompatible`, try the compiler with `--version` in the same environment. Do not disable isolation.

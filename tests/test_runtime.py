@@ -848,6 +848,64 @@ class Runtime(unittest.TestCase):
             self.call("resume", {"endpoint": "stepfun/fp8"})
         p.catalog.assert_not_called()
 
+    def test_legacy_plan_resume_checks_original_bytes(self):
+        # A v0.11.0 plan and state. Do not generate the expected bytes with
+        # the current renderer: a label or whitespace change must break this test.
+        self.start(command="$orchestrator model=sol -- work",
+                   stages=[dict(tasks=["part"], scope=["src/"])] * 2)
+        plan = self.root / self.name
+        state_path = self.root / ws.STATE / "runs" / plan.stem / "state.json"
+        state = json.loads(state_path.read_bytes())
+        self.assertEqual(state.pop("plan_language"), "en")
+        ws.save(state_path, state)
+        legacy = """# work
+
+Исполнитель openai / sol, effort=high, iterations=3
+
+Статус — ready
+
+## Этап 1
+
+Область — src/
+
+- [ ] T1. part
+
+- [ ] CP1. Принято оркестратором
+
+## Этап 2
+
+Область — src/
+
+- [ ] T1. part
+
+- [ ] CP2. Принято оркестратором
+""".encode()
+        plan.write_bytes(legacy)
+        self.assertEqual(self.call("status")["status"], "ready")
+        self.call("resume", {"iterations": 4})
+        updated = legacy.replace(b"iterations=3", b"iterations=4")
+        self.assertEqual(plan.read_bytes(), updated)
+        plan.write_bytes(updated.replace(b"[ ] CP1", b"[x] CP1"))
+        with self.assertRaisesRegex(p.Failure, "plan_changed"):
+            self.call("status")
+
+    def test_english_protocol_preserves_task_language(self):
+        for task in ("Check the screen", "Проверь экран"):
+            with self.subTest(task=task):
+                command = f"$orchestrator model=sol effort=medium -- {task}"
+                self.assertEqual(self.call("parse", {"command": command})["task"], task)
+                self.start(command, stages=[dict(tasks=[task], scope=["src/"])] * 2)
+                plan = (self.root / self.name).read_text(encoding="utf-8")
+                self.assertIn("## Stage 1", plan)
+                self.assertIn("Accepted by the orchestrator", plan)
+                self.assertIn(task, plan)
+                delegated = self.call("run")
+                self.assertEqual(delegated["model"], "sol")
+                self.assertEqual(delegated["effort"], "medium")
+                self.assertIn("Complete stage 1", delegated["message"])
+                self.assertIn(task, delegated["message"])
+                self.assertNotRegex(delegated["message"].replace(task, ""), "[А-Яа-яЁё]")
+
     def test_resume_protects_plan_during_catalog_and_write_failure(self):
         self.start(stages=[dict(tasks=["part"], scope=["src/"])] * 2)
         plan = self.root / self.name

@@ -1,107 +1,109 @@
-# История изменений
+# Changelog
 
-## Невыпущенные изменения
+[Русская версия](docs/ru/CHANGELOG.md)
 
-- Оркестратор продолжает работу с полностью скопированным снимком при отказе переименования и указывает его путь и код ОС. Review восстанавливает старые прерванные снимки только для чтения после сверки с базой.
+## Unreleased
+
+- If renaming a fully copied snapshot is denied, the orchestrator continues with that snapshot and reports its path and OS error code. Review recovers older interrupted read-only snapshots only after checking them against the baseline.
 
 ## 0.11.0
 
-- Добавлена локальная команда refresh-base для этапа awaiting_verify. Она обновляет базу и рабочую копию после отдельных изменений проекта, сохраняет diff исполнителя и архивирует проверки прежнего digest.
+- Added the local `refresh-base` command for stages in `awaiting_verify`. It refreshes the baseline and working copy after separate project changes, preserves the executor's diff, and archives verification results for the previous digest.
 
 ## 0.10.1
 
-- Сохранены код и безопасная диагностика invalid_progress с отметками из чек-листа.
-- Host-check сохраняет частичные счётчики одиночного прогона и результат неудачной проверки при ошибке сверки коллекции. Для успешного прогона можно исправить метаданные без повторного запуска тестов.
+- Preserved the `invalid_progress` code and safe diagnostics with the checklist entries.
+- `host-check` retains partial counters for a single run and the failed check result when test collection reconciliation fails. A successful run's metadata can be corrected without rerunning the tests.
 
 ## 0.10.0
 
-- Добавлены начальный снимок preflight, контроль возраста заметок, напоминания о времени и отчёт partial для незавершённых заданий.
-- Реле различает начало запроса, HTTP-ответ, завершение потока и обрыв. Сохраняются фаза сбоя, частичные подтверждения поставщика и статистика повторов команд.
-- Команды проверок можно закрепить через host_commands и plan-checks. Для прогонов в нескольких процессах сверяются отдельные результаты и размер коллекции.
-- Verify сохраняет отдельный отчёт с историей проверок. Accept сверяет его и возвращает ссылку и список перенесённых путей.
+- Added an initial preflight snapshot, note-age checks, time reminders, and a `partial` report for unfinished assignments.
+- The relay distinguishes request start, HTTP response, stream completion, and interruption. It records the failure phase, partial provider confirmations, and command retry statistics.
+- Verification commands can be fixed in advance via `host_commands` and `plan-checks`. For multi-process runs, individual results and collection size are reconciled.
+- `verify` saves a separate report with check history. `accept` validates that report and returns its reference and the paths applied.
 
 ## 0.9.0
 
-- Добавлены статус awaiting_verify, номер попытки внутри этапа и прогресс проверок хоста.
-- host-check и verify сохраняют историю неудачных прогонов и повторов, нативные сбои и сравнение предупреждений между этапами.
-- Инструкции описывают диагностику зависимости тестов от порядка запуска и общего состояния.
+- Added the `awaiting_verify` status, a per-stage attempt number, and host-check progress.
+- `host-check` and `verify` retain the history of failed runs and retries, native failures, and warning comparisons between stages.
+- Documented how to diagnose test failures that depend on execution order or shared state.
 
 ## 0.8.0
 
-- Исправления OpenRouter получили отдельные пункты F и структурированные замечания хоста. Отчёт показывает попытку последнего изменения текста.
-- Добавлена проверка регистрации pytest-qt и автозагрузки, расширен разбор аргументов PowerShell и подсчёт причин ошибок команд.
+- OpenRouter fixes have separate F items and structured host feedback. The report identifies the attempt in which the text last changed.
+- Added checks for pytest-qt registration and plugin autoload, expanded PowerShell argument parsing, and improved counting of command failure causes.
 
 ## 0.7.0
 
-- Во время запуска OpenRouter status показывает running и читает прогресс без захвата блокировки. Проверяется наличие управляющего процесса.
-- Прогресс включает фазу, время событий CLI и провайдера, накопленные метрики и отдельную дату изменения заметки. При выходе сохраняется результат попытки.
-- Инструкции для новых планов выделяют небольшие пункты чек-листа внутри этапа.
+- During an OpenRouter run, `status` shows `running` and reads progress without taking the lock. It checks whether the control process is present.
+- Progress includes the phase, CLI and provider event times, cumulative metrics, and a separate note modification time. The attempt result is saved on exit.
+- Instructions for new plans break stages into small checklist items.
 
 ## 0.6.1
 
-- В Windows управляющий процесс OpenRouter запускается с хоста с разрешения клиента. Команды исполнителя остаются в MXC без сети.
-- run проверяет MXC до создания попытки. Команда probe позволяет проверить тот же профиль без ключа и генерации.
-- Диагностика различает HRESULT 0x800706D9, недоступность службы и тайм-аут. Ошибка пробы сохраняет состояние плана и предыдущую копию.
+- On Windows, the OpenRouter control process runs on the host with client authorization. Executor commands remain in MXC without network access.
+- `run` checks MXC before creating an attempt. `probe` tests the same profile without a key or generation.
+- Diagnostics distinguish HRESULT `0x800706D9`, service unavailability, and timeouts. A failed probe preserves plan state and the previous copy.
 
 ## 0.6.0
 
-- OpenRouter сохраняет промежуточный отчёт и чек-лист каждой попытки, включая остановку по тайм-ауту.
-- План задаёт окружения и обязательные проверки хоста. Status показывает pending_verify, accept проверяет наличие результатов verify для снимка.
-- Добавлены замеры времени запросов и команд, безопасная диагностика CLI и передача проверок при отказе MSYS.
-- В Windows исполнитель получает apply_patch.cmd для многострочных правок UTF-8.
+- OpenRouter saves an intermediate report and a checklist for every attempt, including timeouts.
+- The plan sets environments and required host checks. `status` shows `pending_verify`; `accept` checks for `verify` results for the snapshot.
+- Added request and command timing, safe CLI diagnostics, and check handoff when MSYS fails.
+- On Windows the executor receives `apply_patch.cmd` for multiline UTF-8 edits.
 
 ## 0.5.0
 
-- Добавлен локальный шаг `verify ID` для этапов OpenRouter в `blocked` и `review`. Команды, коды выхода и краткие результаты привязываются к снимку и сохраняются в отчёте этапа вместе с исходным отчётом исполнителя в истории приёмки.
-- Если тесты или сборка недоступны в изоляции, скилл проверяет готовый снимок на хосте и проводит приёмку без повторного вызова OpenRouter и расходования лимита исправлений.
+- Added the local `verify ID` step for OpenRouter stages in `blocked` or `review`. Commands, exit codes, and short results are bound to the snapshot and saved in the stage report alongside the original executor report in the acceptance history.
+- If tests or builds are unavailable in isolation, the skill verifies the completed snapshot on the host and performs acceptance without calling OpenRouter again or using up a fix attempt.
 
 ## 0.4.0
 
-- При продолжении плана OpenRouter можно указать или заменить `endpoint` отдельно или вместе с `iterations`. Без параметра сохраняется текущий маршрут.
-- Перед сохранением скрипт проверяет тег для модели и уровня reasoning из плана. При ошибке проверки оба параметра остаются прежними. Принятые этапы, снимки и счётчик исправлений сохраняются.
+- When resuming an OpenRouter plan, `endpoint` can be specified or changed alone or with `iterations`. Without it, the existing route is preserved.
+- Before saving, the script checks the tag against the plan's model and reasoning level. If the check fails, both parameters remain unchanged. Accepted stages, snapshots, and the fix counter are preserved.
 
 ## 0.3.1
 
-- Исправлен разбор команд PowerShell, в которых Codex CLI сочетает одинарные и двойные кавычки. Для отдельных запусков Pytest сохраняется код выхода, в том числе при явном `exit $LASTEXITCODE`.
-- При неподтверждённом результате отчёт и журнал показывают причину. Для составной команды общий код хранится отдельно от результата каждой проверки.
-- Лимит запуска по умолчанию увеличен до часа. При тайм-ауте журнал сохраняет доступные результаты завершённых команд. Прерванный этап требует ревью.
-- Версия исполняемого скрипта доступна через `--version`, `status ID` и метрики исполнителя.
+- Fixed parsing of PowerShell commands in which Codex CLI combines single and double quotes. Individual pytest runs retain their exit codes, including when using an explicit `exit $LASTEXITCODE`.
+- When a result is unconfirmed, the report and log explain why. For compound commands, the overall exit code is stored separately from individual check results.
+- The default run limit is now one hour. On timeout, the log keeps available results from completed commands. An interrupted stage requires review.
+- The running script's version is available via `--version`, `status ID`, and executor metrics.
 
 ## 0.3.0
 
-- Добавлен параметр `endpoint` для OpenRouter, проверка тега модели и передача маршрута во всех запросах CLI без переключения поставщика.
-- Маршрут сохраняется в плане, состоянии запуска и статистике. Существующие планы без endpoint работают по-прежнему.
-- Включены исправления распознавания pytest в PowerShell и учёта отдельных команд проверки.
+- Added an OpenRouter `endpoint` parameter, model-tag validation, and routing for all CLI requests without provider fallback.
+- The route is stored in the plan, run state, and statistics. Existing plans without an endpoint continue to work.
+- Included fixes for recognizing pytest in PowerShell and tracking individual verification commands.
 
 ## 0.2.3
 
-- Отчёт перечисляет причины блокировки и недостающие номера заданий. Пример done учитывает длину этапа.
-- Для blocked добавлена локальная команда `review ID --independent`. Сохраняются исходный отчёт исполнителя и результаты независимых проверок.
-- При продолжении плана можно задать iterations через `resume ID` без сброса использованных исправлений.
-- Сетевые ошибки каталога и CLI содержат безопасное описание причины. Обновлён реестр встроенных моделей, добавлен `astra-6.3`.
+- Reports list blocking reasons and missing task numbers. The `done` example accounts for stage length.
+- Added local `review ID --independent` for `blocked` stages. It preserves the original executor report and independent check results.
+- `resume ID` can change `iterations` without resetting fixes already used.
+- Network errors from the catalog and CLI include a safe description of the cause. Updated the built-in model registry and added `astra-6.3`.
 
 ## 0.2.2
 
-- Добавлены локальный review и адресный fix для прерванных заданий OpenRouter, включая старые снимки.
-- Прогресс доступен в stderr и progress.json. Инструкции скилла переносят ожидание внутрь инструмента.
-- Кеши pytest, Ruff и mypy исключены из снимков. Ошибка outside_scope перечисляет пути.
-- Параметр read_scope ограничивает состав копии. Журнал отдельно сохраняет сведения каталога.
+- Added local `review` and targeted `fix` for interrupted OpenRouter assignments, including older snapshots.
+- Progress is available on stderr and in `progress.json`. Skill instructions keep waiting inside the tool invocation.
+- Snapshots exclude pytest, Ruff, and mypy caches. `outside_scope` errors list the paths involved.
+- `read_scope` limits the files included in a copy. The log stores catalog data separately.
 
 ## 0.2.1
 
-- Один JSON-отчёт допускает окружающий текст. Неподтверждённые проверки и пустые изменения при ожидаемой правке блокируют приёмку.
-- Добавлены счётчик расходов ключа OpenRouter, проверка времени повтора HTTP 429 и диагностика команд.
-- Исправлен доступ к Python и локальному PlatformIO на Windows. Добавлена проверка CH32V003 в изолированном CLI.
+- A single JSON report can be surrounded by text. Unconfirmed checks and an empty diff when edits are expected block acceptance.
+- Added an OpenRouter key usage counter, HTTP 429 retry-time checks, and command diagnostics.
+- Fixed access to Python and local PlatformIO on Windows. Added a CH32V003 check inside the isolated CLI.
 
 ## 0.2.0
 
-- Выбор openai и openrouter, динамическая проверка effort и модели, запуск изолированного Codex CLI.
-- Группы заданий до контрольной точки, возобновление Markdown-планов, ревью и перенос изменений.
-- Локальная статистика, воспроизводимое сравнение режимов, тесты CLI с локальным сервером.
-- Обновление с манифеста первой версии и новый автономный пакет.
+- Added `openai` and `openrouter` provider selection, dynamic effort and model validation, and isolated Codex CLI execution.
+- Grouped tasks into checkpoints; added resumption of Markdown plans, review, and application of changes.
+- Added local statistics, reproducible comparisons between modes, and CLI tests with a local server.
+- Added upgrade from the original manifest format and a new standalone package.
 
-## 0.1.0 — первоначальная версия
+## 0.1.0: Initial release
 
-- Выделен локальный Skill с одним встроенным субагентом, живой проверкой модели и reasoning, независимой приёмкой и контролем Git.
-- Добавлены установки для PowerShell, Bash и из одного промпта, управляемое правило `AGENTS.md`, резервное копирование и удаление по манифесту.
-- Добавлены документация и автоматические проверки жизненного цикла установки.
+- Extracted a local skill with one built-in subagent, live model and reasoning checks, independent acceptance, and Git controls.
+- Added PowerShell, Bash, and single-prompt installers; a managed `AGENTS.md` rule; backups; and manifest-based removal.
+- Added documentation and automated installer lifecycle checks.

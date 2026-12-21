@@ -873,9 +873,9 @@ def completed_event(line):
 
 def worker_reminder(stats, remaining):
     if remaining <= stats.get("reserve_s", 0):
-        return f"До остановки не более {int(remaining)} с. Заверши работу сейчас по правилам лимита задания."
+        return f"At most {int(remaining)} seconds remain. Finish now according to the task deadline instructions."
     if stats.get("checkpoint_overdue") or stats.get("checkpoint_stale") or stats.get("checkpoint_invalid"):
-        return "Обнови WORKER-REPORT.md и отметки по правилам задания перед следующим шагом."
+        return "Update WORKER-REPORT.md and the checklist according to the task instructions before proceeding."
     return ""
 
 
@@ -1003,8 +1003,8 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
     soft = deadline - timedelta(seconds=reserve)
     stats.update(timeout_s=timeout, reserve_s=reserve, deadline_at=deadline.isoformat(),
                  soft_limit_at=soft.isoformat(), cli_started=False, provider_request_started=False)
-    prompt += (f"\nЛимит {timeout} с. Проверь часы UTC после каждого пункта и перед долгой операцией. "
-               f"С {soft.isoformat()} заверши работу и верни результат до {deadline.isoformat()}.")
+    prompt += (f"\nTime limit: {timeout} seconds. Check UTC time after each item and before any long operation. "
+               f"Begin wrapping up at {soft.isoformat()} and return your result before {deadline.isoformat()}.")
     stats.setdefault("provider_seconds", None)
     info = None
     for attempt in range(3):

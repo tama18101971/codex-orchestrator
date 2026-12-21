@@ -1,3 +1,3 @@
-## Локальный Skill orchestrator
+## Local orchestrator skill
 
-Если текущее задание начинается с отдельной команды `$orchestrator`, в том числе в новой сессии, прочитай `.agents/skills/orchestrator/SKILL.md` относительно корня проекта и выполни его инструкции. Цитата, пример и просьба изменить сам Skill не активируют режим. Без явной команды работай в обычном режиме. Если файл Skill недоступен, сообщи об этом и остановись до запуска исполнителя.
+If the current task starts with the separate command `$orchestrator`, including in a new session, read `.agents/skills/orchestrator/SKILL.md` relative to the project root and follow its instructions. Quotations, examples, and requests to modify the skill itself do not activate the workflow. Without an explicit command, work normally. If the skill file is unavailable, report this and stop before launching an executor.

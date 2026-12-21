@@ -1,8 +1,8 @@
-# Реестр моделей встроенных субагентов Codex
+# Built-in Codex subagent models
 
-Снимок от **19.12.2026** по `functions.list_agent_models` в текущем клиенте. Проверены доступные параметры запуска. Исторические испытания восьми моделей описаны отдельно в документации дистрибутива.
+Snapshot from **2026-12-19** using `functions.list_agent_models` in the current client. The launch parameters listed below were verified at that time. The distribution documentation separately describes historical trials with eight models.
 
-| Короткий псевдоним | Псевдоним поколения | Точный ID | Допустимые значения `effort` |
+| Short alias | Generation alias | Exact ID | Supported `effort` values |
 | --- | --- | --- | --- |
 | `luna` | `luna-6` | `gpt-6-luna` | `low`, `medium`, `high`, `xhigh`, `max` |
 | | `luna-5.6` | `gpt-5.6-luna` | `low`, `medium`, `high`, `xhigh`, `max` |
@@ -14,4 +14,4 @@
 | | `astra-6.3` | `gpt-6.3-astra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` |
 | | `astra-6` | `gpt-6-astra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 
-Короткие псевдонимы закреплены за указанными ID. Добавляй новые поколения отдельными строками с однозначным псевдонимом поколения. Перенос короткого псевдонима требует явного решения. Полный ID из живого списка допустим и без строки в таблице. При отсутствии инструмента списка таблица служит предварительным снимком.
+Short aliases stay bound to the IDs shown. Add new generations as separate rows with unambiguous generation aliases. Reassign a short alias only by explicit decision. Accept a full ID from the live catalog even without a row here. If the catalog tool is unavailable, this table is a provisional snapshot.
