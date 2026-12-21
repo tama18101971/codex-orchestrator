@@ -2,7 +2,7 @@
 
 [Русская версия](ru/publishing.md)
 
-The current version is `0.11.0`. When releasing, update `VERSION` for the installers and `SKILL_VERSION` in `orchestrator.py` for the log. After changing the package, rebuild `INSTALL_PROMPT.md` with `python tests/build_install_prompt.py` and run the checks. GitHub Actions checks formats, verifies that the prompt matches the distribution, and runs installer lifecycle and runtime tests without network calls. Tests require Python 3.11+ and PyYAML. The installers do not require Python.
+The current version is `0.11.1`. When releasing, update `VERSION` for the installers and `SKILL_VERSION` in `orchestrator.py` for the log. After changing the package, rebuild `INSTALL_PROMPT.md` with `python tests/build_install_prompt.py` and run the checks. GitHub Actions checks formats, verifies that the prompt matches the distribution, and runs installer lifecycle and runtime tests without network calls. Tests require Python 3.11+ and PyYAML. The installers do not require Python.
 
 ## Local pre-release checks
 

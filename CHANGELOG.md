@@ -2,7 +2,10 @@
 
 [Русская версия](docs/ru/CHANGELOG.md)
 
-## Unreleased
+## 0.11.1
+
+- Orchestrator instructions, CLI help, built-in messages, and new plans use English. Chat replies follow the conversation language. Command syntax is unchanged, and existing Russian plans remain resumable.
+- Added complete English and Russian documentation, including the standalone installation prompts.
 
 - If renaming a fully copied snapshot is denied, the orchestrator continues with that snapshot and reports its path and OS error code. Review recovers older interrupted read-only snapshots only after checking them against the baseline.
 

@@ -1,4 +1,4 @@
-# Codex Orchestrator 0.11.0
+# Codex Orchestrator 0.11.1
 
 [English version](../../README.md)
 
