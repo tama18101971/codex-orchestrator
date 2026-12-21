@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+from socketserver import TCPServer
 import ssl
 import sys
 import subprocess
@@ -1173,13 +1174,24 @@ class RoutedResponses(BaseHTTPRequestHandler):
                 metrics.finish(index, reason)
 
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def __init__(self, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+
+    def server_bind(self):
+        # HTTPServer.server_bind reverse-resolves even a numeric loopback
+        # address. Local setup must not block on DNS or consume the deadline.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 @contextmanager
 def route(info, env, stats, deadline, budget_guard=None):
     # Codex CLI cannot add provider routing to the JSON body itself.
     if "endpoint" not in info and budget_guard is None:
         yield None, None
         return
-    with ThreadingHTTPServer(("127.0.0.1", 0), RoutedResponses) as server:
+    with LoopbackHTTPServer(RoutedResponses) as server:
         token = secrets.token_urlsafe(32)
         env[KEY] = token
         server.authorization = ("Bearer " + token).encode()

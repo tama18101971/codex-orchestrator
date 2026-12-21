@@ -78,6 +78,20 @@ class BudgetTransport(unittest.TestCase):
             waiting.set()
             guard.stop()
 
+    def test_numeric_loopback_relay_does_not_reverse_resolve_its_bind_address(self):
+        env = {}
+        conn = fake_connection()
+        info = dict(model=MODEL, endpoint="test/x", provider_name="Test")
+        with patch.dict(os.environ, {p.KEY: KEY}), patch.object(p, "upstream", return_value=conn), \
+                patch.object(p.socket, "gethostbyaddr", side_effect=AssertionError("unexpected reverse DNS")) as lookup, \
+                p.route(info, env, {}, time.monotonic() + 15) as (url, server):
+            self.assertEqual(server.socket.getsockname(), ("127.0.0.1", server.server_port))
+            self.assertEqual(server.server_name, "127.0.0.1")
+            self.assertEqual(url, f"http://127.0.0.1:{server.server_port}/v1")
+            self.assertEqual(post(server, env)[0], 200)
+            lookup.assert_not_called()
+            conn.request.assert_called_once()
+
     def test_paid_boundary_rechecks_serially_and_latches_until_explicit_retry(self):
         guard, env, row = p.BudgetGuard(CFG), {}, {}
         upstream = fake_connection()
