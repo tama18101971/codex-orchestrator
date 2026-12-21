@@ -1422,6 +1422,109 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.file.read_bytes(), b"edited\n")
             self.assertFalse((self.root / ".pytest_cache").exists())
 
+    def test_candidate_remains_verifiable_when_rename_is_denied(self):
+        dependency = self.root / "shared.py"
+        dependency.write_bytes(b"old dependency\n")
+        self.start(required_checks={"K": "tests"})
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        rename = Path.rename
+        denied = PermissionError(13, "private OS error message")
+        denied.winerror = 5
+
+        def denied_rename(path, target):
+            if path.name == "candidate-1":
+                raise denied
+            return rename(path, target)
+
+        with patch.object(Path, "rename", denied_rename), patch.object(p, "process", side_effect=self.fake) as worker:
+            result = self.call("run")
+            self.assertEqual(worker.call_count, 1)
+        digest = result["changes"]["digest"]
+        self.assertEqual(result["status"], "awaiting_verify")
+        self.assertEqual(result["snapshot_warning"], dict(operation="promote_candidate",
+                         category="PermissionError", errno=13, winerror=5))
+        self.assertEqual(self.root / result["work_path"], folder / "candidate-1")
+        self.assertFalse((folder / "work").exists())
+        self.assertIn("+edited", self.call("diff")["diff"])
+        status = self.call("status")
+        self.assertEqual(status["snapshot_warning"], status["progress"]["snapshot_warning"])
+        self.assertNotIn("private OS error", str(status))
+        with self.assertRaisesRegex(p.Failure, "verify_required"):
+            self.call("accept")
+        dependency.write_bytes(b"new dependency\n")
+        refreshed = self.call("refresh-base", dict(digest=digest, paths=["shared.py"], reason="host update"))
+        digest = refreshed["changes"]["digest"]
+        self.assertEqual((folder / "candidate-1/shared.py").read_bytes(), dependency.read_bytes())
+        check = dict(id="K", digest=digest)
+        self.call("host-check", dict(check, event="start", command="pytest"))
+        self.call("host-check", dict(check, event="finish", exit_code=0, summary="75 passed"))
+        verified = self.call("verify", dict(digest=digest, reason="host", checks=["recorded"],
+                                           report=dict(REPORT, build="skipped")))
+        snapshot = json.loads((self.root / verified["report"]["verify_report"]).read_bytes())
+        self.assertEqual(snapshot["work_path"], result["work_path"])
+        self.assertEqual(self.call("accept")["transferred_paths"], ["src/main.c"])
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        self.assertNotIn("work_path", self.call("status"))
+
+    def test_archive_denial_keeps_old_work_and_uses_new_candidate(self):
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        with patch.object(p, "process", side_effect=self.fake):
+            self.call("run")
+        self.call("fix", dict(feedback="revise"))
+        rename = Path.rename
+
+        def denied_rename(path, target):
+            if path == folder / "work":
+                raise PermissionError(13, "archive denied")
+            return rename(path, target)
+
+        def correction(args, prompt, sandbox, *rest):
+            code, events_data, log = self.fake(args, prompt, sandbox, *rest)
+            (sandbox / "src/main.c").write_bytes(b"revised\n")
+            return code, events_data, log
+
+        with patch.object(Path, "rename", denied_rename), patch.object(p, "process", side_effect=correction):
+            result = self.call("run")
+        self.assertEqual(result["snapshot_warning"]["operation"], "archive_work")
+        self.assertEqual((folder / "work/src/main.c").read_bytes(), b"edited\n")
+        self.assertIn("+revised", self.call("diff")["diff"])
+        self.call("accept")
+        self.assertEqual(self.file.read_bytes(), b"revised\n")
+
+    def test_review_recovers_verified_readonly_candidate_from_older_run(self):
+        self.start(readonly=True, scope=[], required_checks={"G": "tests"})
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        report = dict(REPORT, build="skipped", tests="skipped")
+        with patch.object(p, "process", return_value=(0, events(report, []), b"")):
+            self.call("run")
+        (folder / "work").rename(folder / "candidate-1")
+        path = folder.parent / "state.json"
+        state = json.loads(path.read_bytes())
+        state.update(status="interrupted", interruption="interrupted")
+        for field in ("report", "changes"):
+            state.pop(field)
+        ws.save(path, state)
+        candidate_file = folder / "candidate-1/src/main.c"
+        candidate_file.unlink()
+        with self.assertRaisesRegex(p.Failure, "snapshot_unverified"):
+            self.call("review")
+        self.assertEqual(self.call("status")["status"], "interrupted")
+        candidate_file.write_bytes(self.file.read_bytes())
+        self.assertEqual(self.call("diff"), {"diff": ""})
+        reviewed = self.call("review")
+        self.assertEqual(reviewed["changes"]["paths"], [])
+        self.assertEqual(reviewed["report"]["status"], "interrupted")
+        self.assertEqual(self.root / reviewed["work_path"], folder / "candidate-1")
+        with self.assertRaisesRegex(p.Failure, "verify_required"):
+            self.call("accept")
+        digest = reviewed["changes"]["digest"]
+        self.call("host-check", dict(id="G", digest=digest, event="start", command="pytest"))
+        self.call("host-check", dict(id="G", digest=digest, event="finish", exit_code=0, summary="75 passed"))
+        self.call("verify", dict(digest=digest, reason="independent", checks=["recorded"],
+                                 report=dict(REPORT, build="skipped")))
+        self.assertEqual(self.call("accept")["transferred_paths"], [])
+
     def test_outside_scope_recheck_and_direct_feedback(self):
         self.start()
         def outside(args, prompt, work, *rest):

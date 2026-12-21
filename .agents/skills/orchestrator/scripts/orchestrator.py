@@ -682,11 +682,66 @@ def verification_snapshot(state, report):
     refreshes = stage_base_refreshes(state)
     if refreshes:
         snapshot["base_refreshes"] = refreshes
+    snapshot.update(snapshot_info(state))
     return snapshot
 
 
 def included(stage):
     return stage["scope"] + stage["read_scope"] if "read_scope" in stage else None
+
+
+def work_name(state):
+    name = state.get("work_snapshot", "work")
+    if name != "work" and not re.fullmatch(r"candidate-[1-9][0-9]*", name):
+        raise Failure("unsafe_snapshot")
+    return name
+
+
+def snapshot_info(state):
+    info = {}
+    if "work_snapshot" in state:
+        info["work_path"] = f"{ws.STATE}/runs/{state['id']}/{state['stage'] + 1}/{work_name(state)}"
+    if "snapshot_warning" in state:
+        info["snapshot_warning"] = state["snapshot_warning"]
+    return info
+
+
+def snapshot_io_detail(operation, error):
+    return dict(operation=operation, category=type(error).__name__, errno=error.errno,
+                winerror=getattr(error, "winerror", None))
+
+
+def publish_candidate(folder, candidate, state, row):
+    work = ws.child(folder, "work")
+    operation = "archive_work"
+    try:
+        if work.exists():
+            work.rename(ws.child(folder, f"previous-{state['attempt']}"))
+        operation = "promote_candidate"
+        candidate.rename(work)
+    except PermissionError as exc:
+        # The copy completed. Keep it as the active snapshot without retrying the rename.
+        warning = snapshot_io_detail(operation, exc)
+        row["snapshot_warning"] = state["snapshot_warning"] = warning
+        state["work_snapshot"] = candidate.name
+    else:
+        state.pop("work_snapshot", None)
+
+
+def review_work(folder, state):
+    name = work_name(state)
+    if ws.child(folder, name).is_dir():
+        return name
+    # Older runs did not record whether the copy finished. For a read-only
+    # attempt, exact equality with base proves the orphaned copy is complete.
+    candidate = f"candidate-{state['attempt']}"
+    if name == "work" and state["status"] == "interrupted" and state["readonly"]:
+        base, orphan = (ws.child(folder, part) for part in ("base", candidate))
+        if base.is_dir() and orphan.is_dir():
+            if ws.index(base) != ws.index(orphan):
+                raise Failure("snapshot_unverified", candidate)
+            return candidate
+    raise Failure("no_snapshot")
 
 
 def stage_base_refreshes(state):
@@ -715,7 +770,7 @@ def refresh_base(root, run, folder, state, data):
         raise Failure("review_changed")
     stage = state["stages"][state["stage"]]
     with ws.refresh_base(root, folder, [] if state["readonly"] else stage["scope"], reviewed,
-                         sorted(paths), included(stage)) as refreshed:
+                         sorted(paths), included(stage), work_name(state)) as refreshed:
         entry = dict(stage=state["stage"] + 1, attempt=state["attempt"], previous_digest=reviewed["digest"],
                      digest=refreshed["digest"], paths=sorted(paths), reason=reason, timestamp=provider.utc_now())
         updated = dict(state, changes=refreshed, base_refreshes=state.get("base_refreshes", []) + [entry])
@@ -834,6 +889,7 @@ def finish_progress(folder, state, row):
                      elapsed_s=int(time.time() - state["start"]), updated_at=provider.utc_now())
         if "interruption_detail" in state:
             event["interruption_detail"] = state["interruption_detail"]
+        event.update(snapshot_info(state))
         ws.save(path, event)
     except (OSError, Failure, ValueError):
         pass  # Progress is advisory. Never mask the actual outcome.
@@ -902,12 +958,17 @@ def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
 def external(root, folder, state, row, timeout, tools):
     if not os.environ.get(KEY, "").strip():
         raise Failure("missing_key")
-    base, work = folder / "base", folder / "work"
+    base, work = (ws.child(folder, name) for name in ("base", work_name(state)))
     stage = state["stages"][state["stage"]]
     if not base.exists():
         initial = folder / ("initial-" + str(state["attempt"]))
-        ws.copy(root, initial, project=True, include=included(stage))
-        initial.rename(base)
+        operation = "copy_base"
+        try:
+            ws.copy(root, initial, project=True, include=included(stage))
+            operation = "promote_base"
+            initial.rename(base)
+        except OSError as exc:
+            raise Failure("snapshot_io", snapshot_io_detail(operation, exc)) from None
     else:
         ws.verify_base(root, base, included(stage))
     scope = stage["scope"]
@@ -946,12 +1007,13 @@ def external(root, folder, state, row, timeout, tools):
                 if state.get("findings"):
                     state["fix_done"] = fixed
                 progress.unlink()
-            candidate = folder / ("candidate-" + str(state["attempt"]))
-            ws.copy(sandbox, candidate)
-            if work.exists():
-                work.rename(folder / ("previous-" + str(state["attempt"])))
-            candidate.rename(work)
-            state["changes"] = ws.changes(folder, [] if state["readonly"] else scope)
+            candidate = ws.child(folder, f"candidate-{state['attempt']}")
+            try:
+                ws.copy(sandbox, candidate)
+            except OSError as exc:
+                raise Failure("snapshot_io", snapshot_io_detail("copy_candidate", exc)) from None
+            publish_candidate(folder, candidate, state, row)
+            state["changes"] = ws.changes(folder, [] if state["readonly"] else scope, work_name(state))
             state["done"] = done
             row.update(files=len(state["changes"]["paths"]), added=state["changes"]["added"],
                        removed=state["changes"]["removed"])
@@ -986,7 +1048,8 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("invalid_host_event")
         if "local_verification" in state["report"]:
             raise Failure("already_verified")
-        if (data.get("event") == "start" or data.get("exit_code") == 0) and ws.changes(folder, scope) != state["changes"]:
+        if ((data.get("event") == "start" or data.get("exit_code") == 0)
+                and ws.changes(folder, scope, work_name(state)) != state["changes"]):
             raise Failure("review_changed")
         progress = host_check(state, data)
         persist(root, run, state)
@@ -1000,11 +1063,12 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("invalid_phase", phase)
         if phase == "interrupted" and data is not None:
             raise Failure("invalid_phase", phase)
-        if not all(ws.child(folder, part).is_dir() for part in ("base", "work")):
+        name = review_work(folder, state)
+        if not ws.child(folder, "base").is_dir():
             raise Failure("no_snapshot")
         ws.verify_base(root, folder / "base", included(stage))
-        changes = ws.changes(folder, scope)
-        if not changes["paths"] and (not local or scope):
+        changes = ws.changes(folder, scope, name)
+        if not changes["paths"] and (scope or (not local and not state["readonly"])):
             raise Failure("no_changes")
         if phase == "blocked" or local:
             if changes != state.get("changes"):
@@ -1020,17 +1084,20 @@ def execute(root, run, state, action, data, timeout, tools):
                           reason=state.get("interruption", "unknown"))
             if "interruption_detail" in state:
                 report["interruption_detail"] = state["interruption_detail"]
+            if name != "work":
+                state["work_snapshot"] = name
         if local:
             path = ws.child(folder, f"verify-{state['attempt']}.json")
             report["verify_report"] = path.relative_to(root).as_posix()
             ws.save(path, verification_snapshot(state, report))
         state.update(status="review", changes=changes, report=report)
         persist(root, run, state)
-        return dict(status="review", changes=changes, report=report, pending_verify=pending(state), executor_report=state.get("executor_report"))
+        return dict(status="review", changes=changes, report=report, pending_verify=pending(state),
+                    executor_report=state.get("executor_report"), **snapshot_info(state))
     if action == "diff":
         if native:
             raise Failure("use_project_git_diff")
-        return {"diff": ws.diff(folder).decode("utf-8", "replace")}
+        return {"diff": ws.diff(folder, review_work(folder, state)).decode("utf-8", "replace")}
     if action == "accept":
         if phase == "awaiting_verify":
             raise Failure("verify_required", pending(state))
@@ -1038,6 +1105,9 @@ def execute(root, run, state, action, data, timeout, tools):
             raise Failure("review_required")
         if pending(state):
             raise Failure("verify_required", pending(state))
+        if (state["readonly"] and state["report"].get("status") == "interrupted"
+                and "local_verification" not in state["report"]):
+            raise Failure("verify_required")
         receipt = {}
         if not native:
             path = state["report"].get("verify_report")
@@ -1053,11 +1123,14 @@ def execute(root, run, state, action, data, timeout, tools):
         for key in ("host_checks", "preflight", "interim_report", "sandbox_probe"):
             state.pop(key, None)
         if not native:
-            ws.apply(root, folder, scope, state["changes"], included(stage))
+            ws.apply(root, folder, scope, state["changes"], included(stage), work_name(state))
         state.pop("interruption", None)
         state.pop("interruption_detail", None)
         state["history"].append(dict(stage=index + 1, corrections=state["corrections"],
-                                     report=state.pop("report"), changes=state.pop("changes", None)))
+                                     report=state.pop("report"), changes=state.pop("changes", None),
+                                     **snapshot_info(state)))
+        state.pop("work_snapshot", None)
+        state.pop("snapshot_warning", None)
         if "executor_report" in state:
             state["history"][-1]["executor_report"] = state.pop("executor_report")
         if "findings" in state:
@@ -1069,7 +1142,7 @@ def execute(root, run, state, action, data, timeout, tools):
     if action == "fix":
         if phase not in ("review", "blocked", "interrupted", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
-        if phase == "interrupted" and (native or not (folder / "work").is_dir()):
+        if phase == "interrupted" and (native or not ws.child(folder, work_name(state)).is_dir()):
             raise Failure("no_snapshot")
         if not isinstance(data.get("feedback"), str) or not data["feedback"].strip():
             raise Failure("feedback_required")
@@ -1141,6 +1214,7 @@ def execute(root, run, state, action, data, timeout, tools):
         state.pop("report", None)
         state.pop("interruption", None)
         state.pop("interruption_detail", None)
+        state.pop("snapshot_warning", None)
         persist(root, run, state)
         try:
             before = provider.key_usage() if os.environ.get(KEY) else None
@@ -1166,7 +1240,7 @@ def execute(root, run, state, action, data, timeout, tools):
             state["interruption"] = row["result"]
             if row["result"] == "outside_scope":
                 row["outside_scope"] = exc.detail
-            if row["result"] == "network" or ((row.get("cli_diagnostic") or row.get("relay_error"))
+            if row["result"] in ("network", "snapshot_io") or ((row.get("cli_diagnostic") or row.get("relay_error"))
                                               and getattr(exc, "detail", None)):
                 state["interruption_detail"] = row["detail"] = exc.detail
             finish_progress(folder, state, row)
@@ -1215,7 +1289,7 @@ def execute(root, run, state, action, data, timeout, tools):
     persist(root, run, state)
     record(root, row)
     return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row,
-                pending_verify=pending(state))
+                pending_verify=pending(state), **snapshot_info(state))
 
 
 def pytest_plugins():
@@ -1291,6 +1365,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
             result["skill_version"] = SKILL_VERSION
             if state["provider"] == "openrouter":
+                result.update(snapshot_info(state))
                 result["pending_verify"] = pending(state)
                 refreshes = stage_base_refreshes(state)
                 if refreshes:

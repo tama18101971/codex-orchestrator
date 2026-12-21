@@ -131,38 +131,41 @@ def copy(source, target, project=False, include=None):
         shutil.copy2(src, dst)
 
 
-def diff(folder):
+def diff(folder, work_name="work"):
     # Older snapshots and independent checks may contain ignored caches.
-    for side in ("base", "work"):
+    for side in ("base", work_name):
         for _, dirs, names in os.walk(folder / side):
             if any(name.lower() in CACHES for name in dirs + names):
                 with tempfile.TemporaryDirectory() as tmp:
                     clean = Path(tmp).resolve()
-                    for part in ("base", "work"):
+                    for part in ("base", work_name):
                         copy(folder / part, clean / part)
-                    return git_diff(clean)
-    return git_diff(folder)
+                    return git_diff(clean, work_name)
+    return git_diff(folder, work_name)
 
 
-def git_diff(folder):
+def git_diff(folder, work_name):
     result = subprocess.run(["git", "diff", "--no-index", "--no-ext-diff", "--no-textconv",
-                             "--no-color", "--", "base", "work"], cwd=folder,
+                             "--no-color", "--", "base", work_name], cwd=folder,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env())
     if result.returncode not in (0, 1):
         raise Failure("diff_failed")
     return result.stdout
 
 
-def changes(folder, scope):
-    return snapshot_changes(folder, scope, index(folder / "base"), index(folder / "work"))
+def changes(folder, scope, work_name="work"):
+    base, work = (child(folder, name) for name in ("base", work_name))
+    if not base.is_dir() or not work.is_dir():
+        raise Failure("no_snapshot")
+    return snapshot_changes(folder, scope, index(base), index(work), work_name)
 
 
-def snapshot_changes(folder, scope, before, after):
+def snapshot_changes(folder, scope, before, after, work_name="work"):
     paths = sorted(f for f in before.keys() | after.keys() if before.get(f) != after.get(f))
     outside = [f for f in paths if not matches(f, scope)]
     if outside:
         raise Failure("outside_scope", outside)
-    patch = diff(folder)
+    patch = diff(folder, work_name)
     return dict(paths=paths, digest=hashlib.sha256(json.dumps([before, after], sort_keys=True).encode()).hexdigest(),
                 added=sum(line.startswith(b"+") and not line.startswith(b"+++ ") for line in patch.splitlines()),
                 removed=sum(line.startswith(b"-") and not line.startswith(b"--- ") for line in patch.splitlines()))
@@ -187,10 +190,10 @@ def verify_base(root, base, include=None):
 
 
 @contextmanager
-def refresh_base(root, folder, scope, reviewed, paths, include):
-    base, work = (child(folder, name) for name in ("base", "work"))
+def refresh_base(root, folder, scope, reviewed, paths, include, work_name="work"):
+    base, work = (child(folder, name) for name in ("base", work_name))
     old_base, old_work = index(base), index(work)
-    if snapshot_changes(folder, scope, old_base, old_work) != reviewed:
+    if snapshot_changes(folder, scope, old_base, old_work, work_name) != reviewed:
         raise Failure("review_changed")
     # Check aliases on Windows as well as exact overlaps.
     staged = {os.path.normcase(name) for name in reviewed["paths"]}
@@ -237,7 +240,7 @@ def refresh_base(root, folder, scope, reviewed, paths, include):
             before, after = index(base), index(work)
             if before != project or after != updated_work or project_index(root, include) != project:
                 raise Failure("base_refresh_changed")
-            refreshed = snapshot_changes(folder, scope, before, after)
+            refreshed = snapshot_changes(folder, scope, before, after, work_name)
             if refreshed != dict(reviewed, digest=refreshed["digest"]):
                 raise Failure("review_changed")
             yield refreshed
@@ -253,11 +256,11 @@ def refresh_base(root, folder, scope, reviewed, paths, include):
             raise
 
 
-def apply(root, folder, scope, reviewed, include=None):
-    if changes(folder, scope) != reviewed:
+def apply(root, folder, scope, reviewed, include=None, work_name="work"):
+    if changes(folder, scope, work_name) != reviewed:
         raise Failure("review_changed")
     paths = reviewed["paths"]
-    base, work = folder / "base", folder / "work"
+    base, work = folder / "base", folder / work_name
     verify_base(root, base, include)
     for name in paths:
         if fingerprint(child(root, name)) != fingerprint(base / name):
