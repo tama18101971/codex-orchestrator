@@ -1,6 +1,8 @@
 """Local orchestration state. Run with python -I -B orchestrator.py ACTION ..."""
 import argparse
 from contextlib import nullcontext
+from decimal import Decimal
+import hashlib
 import logging
 import subprocess
 from datetime import datetime, timezone
@@ -22,7 +24,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.11.1"
+SKILL_VERSION = "0.12.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -42,10 +44,39 @@ def iterations(value):
     raise Failure("bad_iterations")
 
 
+def _budget(params):
+    """Only attach a policy to explicitly guarded OpenRouter assignments."""
+    if "reserve_usd" not in params:
+        if "budget_interval" in params:
+            raise Failure("reserve_required")
+        return
+    if params["provider"] != "openrouter":
+        raise Failure("budget_requires_openrouter")
+    reserve = params.pop("reserve_usd")
+    if (len(reserve) > 64 or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", reserve)
+            or Decimal(reserve) <= 0):
+        raise Failure("invalid_reserve")
+    interval = params.pop("budget_interval", "60")
+    if not re.fullmatch(r"[0-9]{1,4}", interval) or not 1 <= int(interval) <= 3600:
+        raise Failure("invalid_budget_interval")
+    params["budget"] = dict(reserve_usd=format(Decimal(reserve), "f"), poll_seconds=int(interval),
+                            grace_seconds=5)
+
+
 def parse(command):
     match = re.match(r"^\$orchestrator(?=\s|$)", command)
     if not match:
         raise Failure("not_invocation")
+    suffix = command[match.end():].strip()
+    if not suffix:
+        return {"action": "status"}
+    words = suffix.split()
+    if words[0] in ("status", "resume"):
+        if len(words) == 1:
+            return {"action": words[0]}
+        if len(words) == 2 and re.fullmatch(r"[0-9a-f]{16}", words[1]):
+            return {"action": words[0], "id": words[1]}
+        raise Failure("invalid_run_id")
     params, task = {}, ""
     for token in re.finditer(r"\S+", command[match.end():]):
         word = token[0]
@@ -59,7 +90,8 @@ def parse(command):
         else:
             task = command[match.end() + token.start():]
             break
-        if key not in ("model", "provider", "endpoint", "iterations", "effort", "plan") or key in params or not value:
+        if key not in ("model", "provider", "endpoint", "iterations", "effort", "plan",
+                       "reserve_usd", "budget_interval") or key in params or not value:
             raise Failure("bad_parameter")
         params[key] = value
     if "iterations" in params:
@@ -85,6 +117,7 @@ def parse(command):
         params.setdefault("effort", None)
         if params["model"].startswith("-"):
             raise Failure("bad_model")
+    _budget(params)
     return dict(params, task=task)
 
 
@@ -195,6 +228,9 @@ def markdown(state):
     lines = ["# " + state["task"].replace("\n", "\n    "), "",
              f"{executor} {state['provider']} / {state['model']}, effort={state['effort'] or 'default'}, "
              f"{endpoint}iterations={state['iterations']}", "", f"{status} — {state['status']}"]
+    if "budget" in state:
+        policy = state["budget"]
+        lines.extend(["", f"OpenRouter reserve: {policy['reserve_usd']} USD; poll: {policy['poll_seconds']} s"])
     for i, stage in enumerate(state["stages"]):
         if stage.get("required_checks"):
             lines.extend(["", f"{checks} {i+1} — " + json.dumps(stage["required_checks"])])
@@ -250,6 +286,46 @@ def resume(root, run, state, data):
     return update_plan(root, run, state, updated)
 
 
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def recover_plan(root, run, state, raw_state, *, readonly):
+    """Recognize only a recorded old/new pair. Status observes; locked commands repair."""
+    marker = ws.child(run, "plan-update.json")
+    try:
+        raw = marker.read_bytes()
+    except FileNotFoundError:
+        return False
+    try:
+        tx = json.loads(raw)
+        fields = {"old_state", "new_state", "old_plan", "new_plan"}
+        if (not isinstance(tx, dict) or set(tx) != fields | {"id", "version"}
+                or tx["id"] != run.name or tx["version"] != 1
+                or any(not isinstance(tx[k], str) or not re.fullmatch("[0-9a-f]{64}", tx[k])
+                       for k in fields)):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise Failure("plan_transaction_changed") from None
+    target = ws.child(root, plan_name(state))
+    actual = _sha(target.read_bytes())
+    rendered = markdown(state)
+    pair = (_sha(raw_state), _sha(rendered))
+    if pair == (tx["new_state"], tx["new_plan"]):
+        if actual not in (tx["old_plan"], tx["new_plan"]):
+            raise Failure("plan_changed")
+        if not readonly and actual != tx["new_plan"]:
+            ws.atomic(target, rendered)
+    elif pair == (tx["old_state"], tx["old_plan"]):
+        if actual != tx["old_plan"]:
+            raise Failure("plan_changed")
+    else:
+        raise Failure("state_changed")
+    if not readonly:
+        marker.unlink()
+    return True
+
+
 def update_plan(root, run, state, updated):
     # A catalog lookup can take several seconds. Don't overwrite a concurrent edit.
     path = ws.child(run, "state.json")
@@ -257,19 +333,39 @@ def update_plan(root, run, state, updated):
     if json.loads(original) != state:
         raise Failure("state_changed")
     plan = ws.child(root, plan_name(state)) if len(state["stages"]) > 1 else None
-    if plan and plan.read_bytes() != markdown(state):
+    if plan is None:
+        ws.save(path, updated)
+        return updated
+    old_plan, new_plan = markdown(state), markdown(updated)
+    if plan.read_bytes() != old_plan:
         raise Failure("plan_changed")
-    ws.save(path, updated)
-    if plan:
-        try:
-            ws.atomic(plan, markdown(updated))
-        except OSError:
+    new_state = json.dumps(updated, ensure_ascii=False, indent=2).encode()
+    marker = ws.child(run, "plan-update.json")
+    if marker.exists():
+        raise Failure("plan_transaction_changed")
+    ws.save(marker, dict(version=1, id=run.name, old_state=_sha(original), new_state=_sha(new_state),
+                         old_plan=_sha(old_plan), new_plan=_sha(new_plan)))
+    if path.read_bytes() != original:
+        raise Failure("state_changed")
+    ws.atomic(path, new_state)
+    if plan.read_bytes() != old_plan:
+        raise Failure("plan_changed")
+    try:
+        ws.atomic(plan, new_plan)
+    except OSError:
+        # Preserve rollback for ordinary write failures; don't undo external changes.
+        if path.read_bytes() == new_state and plan.read_bytes() == old_plan:
             ws.atomic(path, original)
-            raise
+            marker.unlink()
+        raise
+    marker.unlink()
     return updated
 
 
 def environments(stage):
+    if "bundle_stage_id" in stage:
+        # Never infer executable host paths from specification text.
+        return stage.get("environments", {})
     # Legacy plans use a list of host interpreters in the task text.
     paths = dict(re.findall(r"\b([A-Z])\s+([A-Za-z]:[\\/][^,\n]*?[\\/]python\.exe)\b",
                             "\n".join(stage["tasks"])))
@@ -825,6 +921,22 @@ def read_checklist(sandbox, state):
     return done, fixed
 
 
+def last_checklist(state):
+    """Restore both lists from one validated checkpoint, or both from the saved stage."""
+    baseline = state["done"], state.get("fix_done", [])
+    point = state.get("interim_report", {})
+    if not isinstance(point, dict) or (point.get("status"), point.get("stage"), point.get("attempt"),
+            point.get("stage_attempt")) != ("interim", state["stage"] + 1, state["attempt"], state["stage_attempt"]):
+        return baseline
+    done, fixed = point.get("done"), point.get("fix_done")
+    for value, prior, maximum in zip((done, fixed), baseline,
+                                     (len(state["stages"][state["stage"]]["tasks"]), len(state.get("findings", [])))):
+        if (not isinstance(value, list) or not len(prior) <= len(value) <= maximum
+                or any(type(n) is not int or n != i for i, n in enumerate(value, 1))):
+            return baseline
+    return done, fixed
+
+
 def report_health(state, row, origin, updated):
     if state["readonly"]:
         return {}
@@ -1012,8 +1124,10 @@ def external(root, folder, state, row, timeout, tools):
         try:
             report = provider.run(sandbox, assignment(state), state["model"], state["effort"],
                                   row, lambda: ws.index(sandbox) == original,
-                                  timeout, state["readonly"], tools, endpoint=state.get("endpoint"))
+                                  timeout, state["readonly"], tools, endpoint=state.get("endpoint"),
+                                  **({"budget": state["budget"]} if "budget" in state else {}))
         finally:
+            budget_stopping = getattr(sys.exc_info()[1], "code", "") == "budget_pause"
             stop.set()
             watcher.join()
             for key, kind in row.get("msys_checks", {}).items():
@@ -1021,10 +1135,15 @@ def external(root, folder, state, row, timeout, tools):
             done = state["done"]
             if not state["readonly"]:
                 ws.child(sandbox, NOTES).unlink(missing_ok=True)
-                done, fixed = read_checklist(sandbox, state)
+                try:
+                    done, fixed = read_checklist(sandbox, state)
+                except (Failure, OSError, UnicodeError):
+                    if not budget_stopping:
+                        raise
+                    done, fixed = last_checklist(state)
                 if state.get("findings"):
                     state["fix_done"] = fixed
-                progress.unlink()
+                progress.unlink(missing_ok=budget_stopping)
             candidate = ws.child(folder, f"candidate-{state['attempt']}")
             try:
                 ws.copy(sandbox, candidate)
@@ -1038,7 +1157,87 @@ def external(root, folder, state, row, timeout, tools):
     return report
 
 
-def execute(root, run, state, action, data, timeout, tools):
+def run_summary(state):
+    return {"id": state["id"], "task": state["task"], "status": state["status"],
+            "stage": state["stage"], "accepted_stages": len(state.get("history", [])),
+            "total_stages": len(state["stages"])}
+
+
+def local_runs(root):
+    """Discover pending runs only below the caller's repository; never contact a provider."""
+    runs = ws.child(root, f"{ws.STATE}/runs")
+    rows = []
+    if not runs.is_dir():
+        return rows
+    for candidate in sorted(runs.iterdir()):
+        if not re.fullmatch(r"[a-f0-9]{16}", candidate.name):
+            continue
+        path = ws.child(runs, candidate.name + "/state.json")
+        if not path.exists():
+            continue  # init has not published the state yet
+        s = json.loads(path.read_bytes())
+        if s["id"] != candidate.name:
+            raise Failure("invalid_run_id")
+        if s["status"] != "complete":
+            row = run_summary(s)
+            row["updated_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+            rows.append(row)
+    return rows
+
+
+def project_signature(root, stage):
+    digest = json.dumps(ws.project_index(root, included(stage)), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(digest.encode()).hexdigest()
+
+
+def pause_for_budget(root, run, folder, state, detail):
+    """Publish a checkpoint without accepting it. Preserve its identity on low-balance retries."""
+    saved = json.loads(ws.child(run, "state.json").read_bytes())
+    policy = state["budget"]
+    p = state.get("budget_pause")
+    if p is None:
+        base = ws.child(folder, "base")
+        p = dict(since=provider.utc_now(), stage=state["stage"], attempt=state["attempt"],
+                 stage_attempt=state["stage_attempt"], project_signature=None if base.exists() else
+                 project_signature(root, state["stages"][state["stage"]]),
+                 snapshot=work_name(state) if ws.child(folder, work_name(state)).exists() else None,
+                 digest=(state.get("changes") or {}).get("digest"), done=list(state["done"]),
+                 fix_done=list(state.get("fix_done", [])))
+    p = dict(p, reason=detail["reason"], remaining_usd=detail.get("remaining_usd"),
+             reserve_usd=policy["reserve_usd"], next_command="$orchestrator resume")
+    state.update(status="paused_budget", budget_pause=p)
+    state.pop("controller_pid", None)
+    update_plan(root, run, saved, state)
+    return dict(run_summary(state), budget_pause=p, next_command=p["next_command"])
+
+
+def verify_pause(root, folder, state):
+    p = state["budget_pause"]
+    stage = state["stages"][state["stage"]]
+    if (p["stage"], p["attempt"], p["stage_attempt"], p["done"]) != (
+            state["stage"], state["attempt"], state["stage_attempt"], state["done"]):
+        raise Failure("checkpoint_changed")
+    if "fix_done" in p and p["fix_done"] != state.get("fix_done", []):
+        raise Failure("checkpoint_changed")
+    if p["project_signature"] is not None:
+        if project_signature(root, stage) != p["project_signature"]:
+            raise Failure("project_changed")
+        if ws.child(folder, "base").exists():
+            raise Failure("review_changed")
+    else:
+        ws.verify_base(root, ws.child(folder, "base"), included(stage))
+    work = work_name(state)
+    if p["snapshot"] is None:
+        if ws.child(folder, work).exists() or p["digest"] is not None:
+            raise Failure("review_changed")
+    else:
+        if work != p["snapshot"] or not p["digest"] or not ws.child(folder, work).is_dir():
+            raise Failure("review_changed")
+        if ws.changes(folder, [] if state["readonly"] else stage["scope"], work)["digest"] != p["digest"]:
+            raise Failure("review_changed")
+
+
+def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=False):
     index = state["stage"]
     if index >= len(state["stages"]):
         raise Failure("already_complete")
@@ -1195,9 +1394,18 @@ def execute(root, run, state, action, data, timeout, tools):
         row.update(launches=1, seconds=round(time.time() - state["start"], 3))
         report = data["report"]
     elif action == "run":
-        if phase not in ("ready", "interrupted"):
+        if phase not in ("ready", "interrupted") and not (explicit_resume and phase == "paused_budget"):
             raise Failure("invalid_phase", phase)
         if not native:
+            if "budget" in state:
+                if phase == "paused_budget":
+                    verify_pause(root, folder, state)
+                try:
+                    provider.check_budget(state["budget"])
+                except Failure as exc:
+                    if exc.code != "budget_pause":
+                        raise
+                    return pause_for_budget(root, run, folder, state, exc.detail)
             if not os.environ.get(KEY, "").strip():
                 raise Failure("missing_key")
             # Keep the stage and any previous recovery snapshot intact on a local startup failure.
@@ -1212,6 +1420,7 @@ def execute(root, run, state, action, data, timeout, tools):
                 record(root, row)
                 raise
             row["sandbox_probe"] = probe["status"]
+        state.pop("budget_pause", None)
         state.update(attempt=state["attempt"] + 1, start=time.time(),
                      stage_attempt=state.get("stage_attempt", state["attempt"] if not index else 0) + 1)
         if not native:
@@ -1253,6 +1462,11 @@ def execute(root, run, state, action, data, timeout, tools):
                     issues.append("no_correction_activity")
         except BaseException as exc:
             row.update(result=getattr(exc, "code", "interrupted"), seconds=round(time.time()-state["start"], 3))
+            if row["result"] == "budget_pause" and "budget" in state:
+                result = pause_for_budget(root, run, folder, state, exc.detail)
+                finish_progress(folder, state, row)
+                record(root, row)
+                return result
             state["status"] = "interrupted"
             state.pop("controller_pid", None)
             state["interruption"] = row["result"]
@@ -1323,7 +1537,127 @@ def pytest_plugins():
                 plugin_args=["-p", "pytestqt.plugin"] if qt and not autoload and not configured else [])
 
 
+def _publish_initial(root, state, *, recover=False):
+    """Publish a complete plan before making the run visible through state.json."""
+    run = ws.child(root, f"{ws.STATE}/runs/{state['id']}")
+    if not recover or not run.exists():
+        run.mkdir(parents=True)
+    state_path = ws.child(run, "state.json")
+    if state_path.exists():
+        raise Failure("run_already_exists")
+    plan = plan_name(state) if len(state["stages"]) > 1 else None
+    if plan:
+        path = ws.child(root, plan)
+        content = markdown(state)
+        if path.exists():
+            if not recover or path.read_bytes() != content:
+                raise Failure("plan_changed")
+        else:
+            ws.atomic(path, content)
+    ws.save(state_path, state)
+    return {"id": state["id"], "plan": plan}
+
+
+def _bundle_route(state):
+    """Effective dispatch settings, independent of input order and decimal spelling."""
+    route = {key: state[key] for key in ("provider", "model", "effort", "endpoint", "iterations", "budget")
+             if key in state}
+    budget = route.get("budget")
+    if isinstance(budget, dict):
+        reserve = budget.get("reserve_usd")
+        if isinstance(reserve, str) and "." in reserve:
+            route["budget"] = dict(budget, reserve_usd=reserve.rstrip("0").rstrip("."))
+    return route
+
+
+def _check_bundle_request(root, action, data):
+    # The bundle is untrusted specification data. Provider/budget choices and
+    # confirmation arrive separately from the interactive host, not from disk.
+    import planbundle
+    required = {"plan_id", "revision", "execution"}
+    if (not isinstance(data, dict) or not required <= data.keys()
+            or data.keys() - required - ({"approval"} if action == "bundle-import" else set())):
+        raise Failure("invalid_bundle_request")
+    bundle, digest = planbundle.load(root, data["plan_id"], data["revision"])
+    secret = os.environ.get(KEY)
+    if secret and secret in json.dumps(bundle, ensure_ascii=False):
+        raise Failure("secret_in_input")
+    prepared = planbundle.adapt(root, bundle, data["execution"])
+    state = create(prepared)
+    content = dict(plan_id=bundle["plan_id"], revision=bundle["revision"], sha256=digest)
+    route = _bundle_route(state)
+    approval = dict(content, execution_sha256=hashlib.sha256(planbundle.canonical(route)).hexdigest())
+    if action == "bundle-import":
+        if "approval" not in data:
+            raise Failure("bundle_approval_required")
+        if (not isinstance(data["approval"], dict) or type(data["approval"].get("revision")) is not int
+                or data["approval"] != approval):
+            raise Failure("bundle_approval_mismatch")
+    return state, route, content, approval, prepared
+
+
+def _bundle_request(root, action, data):
+    state, route, content, approval, prepared = _check_bundle_request(root, action, data)
+    if action == "bundle-preview":
+        return {**content, "content_approval": content, "execution": route, "approval": approval, "init": prepared,
+                "limitations": ["Preview does not grant approval, validate provider availability, "
+                                "create a run, or launch an executor."]}
+    # Reject stale confirmation before touching even the lock directory, then
+    # reread the bundle under the writer lock before publishing a receipt.
+    with ws.lock(root):
+        state, route, content, _, _ = _check_bundle_request(root, action, data)
+        return _import_bundle(root, state, route, content)
+
+
+def _import_bundle(root, state, route, content):
+    # Use a durable intent *before* creating the runtime state. A retry may
+    # finish a pending write, but never silently recreate a missing committed
+    # run. The deterministic locator detects collisions even after receipt loss.
+    slug, revision = content["plan_id"], content["revision"]
+    identity = f"planbundle-v1:{slug}:{revision}".encode("ascii")
+    run_id = hashlib.sha256(identity).hexdigest()[:16]
+    source = dict(content, path=f"{ws.STATE}/planning/{slug}/{revision}/bundle.json")
+    binding = ws.child(root, f"{ws.STATE}/imports/{slug}/{revision}.json")
+    run = ws.child(root, f"{ws.STATE}/runs/{run_id}")
+    state_path = ws.child(run, "state.json")
+    plan_path = ws.child(root, f"{ws.STATE}/plans/{run_id}.md")
+    if binding.exists():
+        record = json.loads(binding.read_bytes())
+        if not isinstance(record, dict) or record.get("run_id") != run_id or record.get("phase") not in ("pending", "committed"):
+            raise Failure("invalid_bundle_receipt")
+        if record.get("approval") != content:
+            raise Failure("bundle_revision_changed")
+        recorded = record.get("execution")
+        if not isinstance(recorded, dict) or recorded.keys() != route.keys() or _bundle_route(recorded) != route:
+            raise Failure("bundle_execution_changed")
+    else:
+        if run.exists() or plan_path.exists():
+            raise Failure("bundle_run_collision")
+        record = dict(phase="pending", run_id=run_id, approval=content, execution=route)
+        ws.save(binding, record)
+    if state_path.exists():
+        saved = json.loads(state_path.read_bytes())
+        if not isinstance(saved, dict) or saved.get("id") != run_id or saved.get("plan_bundle") != source:
+            raise Failure("bundle_run_collision")
+        planned = len(saved["stages"]) > 1
+        if planned and (not plan_path.is_file() or plan_path.read_bytes() != markdown(saved)):
+            raise Failure("plan_changed")
+        result = dict(id=run_id, plan=plan_name(saved) if planned else None, imported=False)
+    else:
+        if record["phase"] == "committed":
+            raise Failure("bundle_run_missing")
+        state.update(id=run_id, plan_bundle=source)
+        result = dict(_publish_initial(root, state, recover=True), imported=True)
+    if record["phase"] != "committed":
+        ws.save(binding, dict(record, phase="committed"))
+    return dict(result, plan_bundle=source)
+
+
 def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=()):
+    if action in ("bundle-preview", "bundle-import"):
+        if name:
+            raise Failure("invalid_bundle_request")
+        return _bundle_request(root, action, data)
     if action == "pytest-plugins":
         return pytest_plugins()
     if action == "probe" and not name:
@@ -1336,7 +1670,27 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
         return {"key_usage_usd": provider.key_usage()}
     if action == "check":
         return provider.catalog(data["model"], data.get("effort"), endpoint=data.get("endpoint"))
+    # A running subprocess holds the repository lock for the entire attempt.
+    # A duplicate resume must be observable without competing for that lock.
+    continuing = action == "resume" and data is None
+    discover = not name and action in ("status", "resume")
+    if discover:
+        if action == "resume" and not continuing:
+            raise Failure("invalid_run_id")
+        rows = local_runs(root)
+        if len(rows) != 1:
+            return dict(status="selection_required" if rows else "no_runs", runs=rows)
+        name = rows[0]["id"]
+    if continuing and ws.child(root, ws.STATE + ".lock").is_dir():
+        status = handle(root, "status", name)
+        if status["status"] == "running":
+            return status
+        raise Failure("project_busy")
     with nullcontext() if action == "status" else ws.lock(root):
+        if discover and continuing:
+            rows = local_runs(root)
+            if len(rows) != 1 or rows[0]["id"] != name:
+                return dict(status="selection_required" if rows else "no_runs", runs=rows)
         if action in ("record", "experiment"):
             fields = (*METRICS, "id", "stage", "provider", "model", "endpoint", "effort", "role",
                       "task_type", "result", "mode", "revision", "quality", "plus_usage")
@@ -1348,22 +1702,20 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             record(root, row, "experiments" if action == "experiment" else "usage")
             return {"status": "recorded"}
         if action == "init":
-            state = create(data)
-            run = ws.child(root, f"{ws.STATE}/runs/{state['id']}")
-            run.mkdir(parents=True)
-            persist(root, run, state)
-            return {"id": state["id"], "plan": plan_name(state) if len(state["stages"]) > 1 else None}
+            return _publish_initial(root, create(data))
         match = re.fullmatch(r"(?:\.codex-orchestrator/plans/([0-9a-f]{16})\.md|([0-9a-f]{16}))", name)
         if not match:
             raise Failure("invalid_run_id")
         run = ws.child(root, f"{ws.STATE}/runs/{match[1] or match[2]}")
-        state = json.loads(ws.child(run, "state.json").read_bytes())
+        raw_state = ws.child(run, "state.json").read_bytes()
+        state = json.loads(raw_state)
         if state["id"] != run.name:
             raise Failure("invalid_run_id")
         running = state["status"] == "running"
-        if len(state["stages"]) > 1 and not (running and action == "status"):
-            path = ws.child(root, plan_name(state))
-            if path.read_bytes() != markdown(state):
+        if len(state["stages"]) > 1 or ws.child(run, "plan-update.json").exists():
+            recorded = recover_plan(root, run, state, raw_state, readonly=action == "status")
+            if not recorded and not (running and action == "status") and (
+                    ws.child(root, plan_name(state)).read_bytes() != markdown(state)):
                 raise Failure("plan_changed")
         if running:
             if process_alive(state.get("controller_pid")) and (root / (ws.STATE + ".lock")).is_dir():
@@ -1377,11 +1729,21 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                 raise Failure("external_only")
             return provider.probe_mxc(state["readonly"], tools, timeout)
         if action in ("status", "resume"):
-            if action == "resume":
+            if continuing and state["status"] in ("paused_budget", "ready", "interrupted"):
+                output = execute(root, run, state, "run", None, timeout, tools, explicit_resume=True)
+                return {**run_summary(state), **output}
+            if action == "resume" and not continuing:
                 state = resume(root, run, state, data)
             result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
-            result["skill_version"] = SKILL_VERSION
+            result.update(run_summary(state), skill_version=SKILL_VERSION)
+            if "plan_bundle" in state:
+                result["plan_bundle"] = state["plan_bundle"]
+            if "budget" in state:
+                result["budget"] = state["budget"]
+            if "budget_pause" in state:
+                result["budget_pause"] = state["budget_pause"]
+                result["next_command"] = "$orchestrator resume"
             if state["provider"] == "openrouter":
                 result.update(snapshot_info(state))
                 result["pending_verify"] = pending(state)
@@ -1421,7 +1783,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["plan-checks", "refresh-base", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["bundle-preview", "bundle-import", "plan-checks", "refresh-base", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
@@ -1441,12 +1803,12 @@ def main():
         if args.independent and args.action != "review":
             raise Failure("review_required")
         if args.independent or args.action in (
-                "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
+                "bundle-preview", "bundle-import", "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
                 "verify", "record", "experiment"):
-            raw = sys.stdin.buffer.read().decode("utf-8-sig")
+            raw = "" if args.action == "resume" and sys.stdin.isatty() else sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():
                 raise Failure("independent_report_required")
-            data = json.loads(raw)
+            data = None if args.action == "resume" and not raw.strip() else json.loads(raw)
             if args.independent and not isinstance(data, dict):
                 raise Failure("independent_report_required")
             if secret and secret in json.dumps(data, ensure_ascii=False):

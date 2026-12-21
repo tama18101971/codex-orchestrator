@@ -11,6 +11,32 @@ You need Git, Python 3.11 or later, and a Codex CLI executable that supports `--
 3. In the environment that runs the script, check only whether the variable is present. In PowerShell, `[bool]$env:OPENROUTER_API_KEY` should return `True`. In Bash, use `test -n "$OPENROUTER_API_KEY"`. If the parent client filters out API keys, the script returns `missing_key`. Do not disable filtering for all commands or paste the key into a prompt.
 4. Install the skill in the target project and open a new session. See the [command guide](usage.md) for a run with explicit effort. Selecting a paid model ID authorizes its use through the end of this task. Use a separate project without confidential data for testing.
 
+## Check a key's remaining limit
+
+In the target project's Codex session, invoke `$openrouter-key-balance`. No active task, executor, or model selection is needed. The skill replies in the language of your conversation. To run the same check directly from the project root (Python 3.11+):
+
+```text
+python -I -B .agents/skills/openrouter-key-balance/scripts/check_balance.py
+```
+
+The host reads `OPENROUTER_API_KEY` from its environment and makes one read-only HTTPS request to `https://openrouter.ai/api/v1/key`. The script does not follow redirects, call a model, or start a run. On success it prints only `limit` (the key's configured cap) and `limit_remaining` (the amount left under that cap), both in USD. For example, `{"limit": 10, "limit_remaining": 0}` means that no allowance remains. When both values are `null`, the key has no key-specific cap; that does **not** mean the account has unlimited credits. A failed check is not a zero balance: the script exits unsuccessfully with a sanitized error, not the raw response. Do not paste the key or dump environment variables to troubleshoot it.
+
+This is not account credit or accumulated spend. For spending to date, the existing `orchestrator.py usage` command is unchanged. For the distinction and reset windows, see [OpenRouter's limits reference](https://openrouter.ai/docs/api/reference/limits).
+
+## Automatic budget pause
+
+The manual balance skill only reports the key limit. To protect a specific OpenRouter run, set a positive reserve in USD when starting the task. This example leaves a $1 reserve and sets the active check interval to 30 seconds; omit `budget_interval` for the 60-second default. Replace the model ID and task as needed.
+
+```text
+$orchestrator provider=openrouter model=z-ai/glm-5.3-flash reserve_usd=1.00 budget_interval=30 -- Inspect README.md
+```
+
+The host checks the same key before paid work and monitors it while the attempt is active. No checks run for idle repositories. If the key's remaining limit reaches or drops below the reserve, or cannot be verified (including an uncapped key), the guard blocks new paid requests. A payment refusal from OpenRouter also pauses the guarded run. Work already in flight can still be billed: other repositories may share the same key and OpenRouter's accounting can lag. Set a provider-side key limit if you need a spending ceiling.
+
+On a pause, the orchestrator preserves the current work and last known checkpoint and gives the executor bounded time to stop. A partially completed stage is **not accepted**. Fix the key or raise its available allowance above the reserve, open the same repository (even in a fresh chat), and type `$orchestrator resume`. Resumption is explicit, uses the same run ID, and rechecks the key and saved files. Accepted stages are not repeated. The controller does not promise to resume an interrupted model request mid-generation. Use `$orchestrator status` to see what happened without calling a provider. Without `reserve_usd`, the budget guard is off; existing OpenAI runs are unchanged.
+
+If the worker stops in the middle of a checklist write, the controller retains both completed tasks and completed review fixes from the same valid checkpoint. If a multi-stage budget pause is interrupted between saving state and updating the plan, status remains read-only. The next locked command can finish the interrupted write only when the exact recorded state and plan still match. If either file was edited, inspect the difference rather than overwriting it.
+
 ## Choosing an endpoint
 
 To pin a provider for every request in a task, specify one exact `tag` from the [GLM-5.3-Flash endpoint catalog](https://openrouter.ai/api/v1/models/z-ai/glm-5.3-flash/endpoints) or the corresponding catalog for your model. Include the suffix to select a specific variant. Under [OpenRouter’s routing rules](https://openrouter.ai/docs/guides/routing/provider-selection), a provider’s base name can cover multiple variants.

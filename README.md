@@ -1,14 +1,23 @@
-# Codex Orchestrator 0.11.1
+# Codex Orchestrator 0.12.0
 
 [Русская версия](docs/ru/README.md)
 
-Codex Orchestrator is a project-local skill for Codex Desktop. The primary model plans the stages, assigns one executor at a time, and independently reviews its work. A built-in Codex subagent edits the project itself: its changes are already in the working tree when review starts. An OpenRouter executor edits a separate copy. Only accepted changes in allowed paths are applied to the project.
+Codex Orchestrator installs three skills in your project for Codex Desktop: use `$project-planner` to turn an idea into a specification, `$orchestrator` to execute and review staged work, and `$openrouter-key-balance` to check a key’s remaining allowance. Run them in the target repository; other repositories keep their own plans and checkpoints.
+
+When you invoke `$orchestrator`, the primary model plans the stages, assigns one executor at a time, and independently reviews its work. A built-in Codex subagent edits the project itself: its changes are already in the working tree when review starts. An OpenRouter executor edits a separate copy. Only accepted changes in allowed paths are applied to the project.
 
 For multi-stage tasks, you can [resume a saved plan](docs/usage.md#from-task-to-acceptance). If you need to change the host project before accepting an OpenRouter result, see [Refreshing the base before verification](docs/usage.md#refreshing-the-base-before-verification).
+
+To check the remaining USD allowance on your OpenRouter key, invoke the separate [`$openrouter-key-balance` skill](docs/openrouter.md#check-a-keys-remaining-limit). Checking the key does not start an executor. To pause a run automatically near the key limit, [set a reserve](docs/openrouter.md#automatic-budget-pause) when starting the task. Use `$orchestrator status` or `$orchestrator resume` in the same repository, even in a new chat.
+
+For an idea that needs design decisions, start with [`$project-planner`](docs/project-planner.md). It interviews you in your language and saves a repo-local specification. Approving a plan does not import it, start a worker, or authorize spending.
 
 ## Examples
 
 ```text
+$project-planner
+$openrouter-key-balance
+$orchestrator status
 $orchestrator luna Explain how this project works
 $orchestrator provider=openai model=sol effort=high iterations=2 -- Implement UART
 $orchestrator provider=openrouter model=mistralai/mistral-5-flash effort=high -- Add an overflow test
@@ -75,3 +84,5 @@ bash scripts/uninstall.sh --project "$HOME/projects/My project"
 If the command is not recognized, open a new session at the project root and check `AGENTS.md`, `AGENTS.override.md`, and the path to the skill. If the model is unavailable, choose a full ID and reasoning level from your client's list. If the installer reports a conflict, save your copy and compare the files before uninstalling or updating. [Common problems](docs/troubleshooting.md)
 
 [Changelog](CHANGELOG.md) · [Preparing a release](docs/publishing.md)
+
+[Preview and import a PlanBundle](docs/planbundle.md) to create a ready run from a separately approved revision without starting a worker.

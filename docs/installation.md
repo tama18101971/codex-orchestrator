@@ -4,7 +4,7 @@
 
 Choose an existing project directory. Both installers support the current directory and a dry run. Preview the changes before first installation and before updating. [Windows, Linux, and macOS commands](../README.md#quick-installation)
 
-Installation adds six skill files, creates `.codex-orchestrator/manifest`, and inserts a section in `AGENTS.md` between `<!-- codex-orchestrator:begin -->` and `<!-- codex-orchestrator:end -->`. A repeat installation replaces only the managed section and skill files whose contents match their recorded hashes. The manifest stores the version, SHA-256 hashes of the section and six files, and whether `AGENTS.md` existed before installation.
+Installation adds three project skills: `orchestrator`, `openrouter-key-balance`, and `project-planner`. It creates `.codex-orchestrator/manifest` and inserts a section in `AGENTS.md` between `<!-- codex-orchestrator:begin -->` and `<!-- codex-orchestrator:end -->`. The manifest records the version, SHA-256 hashes of that section and the thirteen managed files, and whether `AGENTS.md` existed beforehand. A repeat installation updates only unmodified managed content. The key check is invoked independently: installation never performs it.
 
 The project retains control of `.codex/config.toml`, custom roles, and other skills. The installers handle existing `AGENTS.md` files in UTF-8, with or without a BOM and with LF or CRLF line endings; they preserve bytes outside the managed section. For UTF-16, agree on an encoding conversion with the project owner first. If `AGENTS.override.md` overrides the root `AGENTS.md`, add the invocation rule manually to the active file or use the explicit skills selector.
 
@@ -12,9 +12,9 @@ Before writing, the installer backs up affected files in a separate `.codex-orch
 
 ## Manual installation and migration
 
-1. Check that the name `orchestrator` is free. Copy the six files from `.agents/skills/orchestrator/`, preserving their paths.
+1. Check that none of `.agents/skills/orchestrator/`, `.agents/skills/openrouter-key-balance/`, or `.agents/skills/project-planner/` already belongs to another installation. Copy all three skill directories from the distribution, preserving their paths.
 2. Add the rule from `scripts/agents-block.md` to the active `AGENTS.md`. Start a new session at the project root.
-3. For manual removal, delete the six files you copied and only the rule you added. A manual installation has no manifest.
+3. For manual removal, delete only the skill files you copied and only the rule you added. A manual installation has no manifest.
 
 The installers stop if they find an existing skill without a manifest. To migrate, back up the old skill directory and rule, then compare them with the distribution. Manually clear the standard skill path and remove the old rule **after** backing up and comparing. Run the installer; review and reapply your customizations separately.
 
@@ -24,6 +24,6 @@ The [installation prompt](../INSTALL_PROMPT.md) contains the package and install
 
 ## Manifest compatibility
 
-Preview and rerun the installer from the new version. It reads a legacy `codex-orchestrator/1` manifest with three file hashes, checks for conflicts, and writes a `codex-orchestrator/2` manifest with six file hashes. The additional files in the skill are `scripts/orchestrator.py`, `scripts/provider.py`, and `scripts/workspace.py`. Use the new installer for subsequent removal. The `plans`, `runs`, and `stats` directories and backups remain after removal.
+Preview and rerun the new installer to migrate a `codex-orchestrator/1`, `/2`, `/3`, or `/4` manifest. It checks for conflicts before recording all thirteen files in a `codex-orchestrator/5` manifest. When installing fresh or upgrading from /1 or /2, if an unmanaged `.agents/skills/openrouter-key-balance/` directory already exists, even if empty, the installer stops rather than adopting it. On a fresh installation or an upgrade from /1 through /4 the same protection applies to `.agents/skills/project-planner/`. Back up the directory and compare its contents before resolving the conflict. Removing an older installation with the new uninstaller leaves that unmanaged directory alone. Use the new uninstaller after upgrading. The `planning`, `imports`, `plans`, `runs`, and `stats` directories and backups remain after removal.
 
 Add `.codex-orchestrator/` and `.codex-orchestrator.lock/` to the target project's local Git exclusions. Snapshots contain source code, assignments, and reports. The installer does not change your Git ignore rules. The [OpenRouter guide](openrouter.md) covers additional requirements. Installing without OpenRouter does not require a key.

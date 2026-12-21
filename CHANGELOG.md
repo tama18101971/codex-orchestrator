@@ -2,6 +2,13 @@
 
 [Русская версия](docs/ru/CHANGELOG.md)
 
+## 0.12.0
+
+- Plan software, website and graphics projects with `$project-planner`. Interviews and revisions stay in the repository. PlanBundle v1 separates approval of a revision from preview, import and execution. If the runner cannot enforce a required acceptance check, it refuses the handoff.
+- Check an OpenRouter key’s USD spending cap and remaining allowance with `$openrouter-key-balance`, without calling a model. This is not the account balance.
+- Set an optional reserve for a paid OpenRouter run. At the reserve, or if the allowance cannot be verified, the orchestrator pauses before admitting new paid requests. In-flight requests can still incur charges. Use `$orchestrator status` or `$orchestrator resume` in the same repository without copying a run ID.
+- Both installers now manage all three project skills and upgrade earlier managed installations. The English and Russian standalone installation prompts contain the same offline package. The OpenRouter loopback relay no longer waits for reverse DNS on startup.
+
 ## 0.11.1
 
 - Orchestrator instructions, CLI help, built-in messages, and new plans use English. Chat replies follow the conversation language. Command syntax is unchanged, and existing Russian plans remain resumable.

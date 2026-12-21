@@ -19,11 +19,16 @@ $package = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if ($root -eq $package -or $null -eq $item.Parent) { throw 'Select a separate project directory.' }
 
 $skill = '.agents/skills/orchestrator'
+$balance = '.agents/skills/openrouter-key-balance'
+$planner = '.agents/skills/project-planner'
 $state = '.codex-orchestrator'
 $lock = Join-Path $root '.codex-orchestrator.lock'
 $manifest = "$state/manifest"
 $files = @("$skill/SKILL.md", "$skill/agents/openai.yaml", "$skill/references/models.md")
 $files += @("$skill/scripts/orchestrator.py", "$skill/scripts/provider.py", "$skill/scripts/workspace.py")
+$files += @("$balance/SKILL.md", "$balance/agents/openai.yaml", "$balance/scripts/check_balance.py")
+$files += "$skill/scripts/planbundle.py"
+$files += @("$planner/SKILL.md", "$planner/agents/openai.yaml", "$planner/scripts/planner.py")
 $begin = '<!-- codex-orchestrator:begin -->'
 $end = '<!-- codex-orchestrator:end -->'
 # Latin-1 maps each byte to a character, allowing byte-preserving splices.
@@ -84,7 +89,7 @@ function Write-Atomic([string]$Relative, [byte[]]$Data) {
 
 Assert-PathKind "$state/backups" $false
 Assert-PathKind '.codex-orchestrator.lock' $false
-foreach ($file in @('AGENTS.md', $manifest) + $files) { Assert-PathKind $file $true }
+foreach ($file in @('AGENTS.md', $manifest)) { Assert-PathKind $file $true }
 
 $locked = $false
 $backup = $null
@@ -101,8 +106,16 @@ try {
     $owned = [IO.File]::Exists($manifestPath)
     if ($owned) {
         $raw = Read-BytesAsText $manifestPath
-        $count = if ($raw.StartsWith("codex-orchestrator/1`n")) { 3 } else { $files.Count }
-        $record = [regex]::Match($raw, '\Acodex-orchestrator/[12]\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n' +
+        # Hash order and file count are fixed for each generation.
+        $count = switch ($raw.Split([char]10)[0]) {
+            'codex-orchestrator/1' { 3 }
+            'codex-orchestrator/2' { 6 }
+            'codex-orchestrator/3' { 9 }
+            'codex-orchestrator/4' { 10 }
+            'codex-orchestrator/5' { 13 }
+            default { throw 'Invalid installation manifest.' }
+        }
+        $record = [regex]::Match($raw, '\Acodex-orchestrator/[12345]\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n' +
             ('([0-9a-f]{64})\n' * $count) + '\z')
         if (-not $record.Success) { throw 'Invalid installation manifest.' }
         $installedVersion = $record.Groups[1].Value
@@ -110,6 +123,18 @@ try {
     } elseif ($Uninstall) {
         Write-Output 'No managed installation found.'
         return
+    }
+
+    # Do not inspect unrelated skills when removing an older installation.
+    $countToCheck = if ($Uninstall) { $count } else { $files.Count }
+    foreach ($file in $files[0..($countToCheck-1)]) { Assert-PathKind $file $true }
+    if (-not $Uninstall -and (-not $owned -or $count -lt 9) -and
+            [IO.Directory]::Exists((Join-Path $root $balance))) {
+        throw "Unmanaged skill directory already exists: $balance"
+    }
+    if (-not $Uninstall -and (-not $owned -or $count -lt 13) -and
+            [IO.Directory]::Exists((Join-Path $root $planner))) {
+        throw "Unmanaged skill directory already exists: $planner"
     }
 
     $agentsPath = Join-Path $root 'AGENTS.md'
@@ -136,7 +161,7 @@ try {
         if (-not $managed -or (Get-Digest ($bytes.GetBytes($managed))) -cne $record.Groups[3].Value) {
             throw 'The AGENTS.md managed section is missing or edited. Resolve it before proceeding.'
         }
-        for ($i = 0; $i -lt $files.Count; $i++) {
+        for ($i = 0; $i -lt $countToCheck; $i++) {
             $path = Join-Path $root $files[$i]
             if ($i -ge $count) {
                 if (-not $Uninstall -and [IO.File]::Exists($path)) { throw "Unmanaged file: $path" }
@@ -173,7 +198,7 @@ try {
         $lf = [string][char]10
         $newBlock = $begin + $lf + $blockBody + $lf + $end + $lf
         $blockHash = Get-Digest ($bytes.GetBytes($newBlock))
-        $manifestLines = @('codex-orchestrator/2', "version $version", "agents $origin", "block $blockHash")
+        $manifestLines = @('codex-orchestrator/5', "version $version", "agents $origin", "block $blockHash")
         if ($owned) {
             $newAgents = $prefix + $body + $newBlock + $after
             Write-Output "Update $installedVersion to $version in $root"
@@ -214,7 +239,10 @@ try {
         else { Write-Atomic $file $writes[$file] }
     }
     if ($Uninstall) {
-        foreach ($directory in @("$skill/agents", "$skill/references", "$skill/scripts", $skill)) {
+        $dirs = @("$skill/agents", "$skill/references", "$skill/scripts", $skill)
+        if ($count -ge 9) { $dirs += @("$balance/agents", "$balance/scripts", $balance) }
+        if ($count -ge 13) { $dirs += @("$planner/agents", "$planner/scripts", $planner) }
+        foreach ($directory in $dirs) {
             try { [IO.Directory]::Delete((Join-Path $root $directory)) }
             catch [IO.IOException] { }
             catch [UnauthorizedAccessException] { }

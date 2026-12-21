@@ -1,0 +1,6 @@
+interface:
+  display_name: "Project Planner"
+  short_description: "Plan software, websites, and graphics without starting execution"
+
+policy:
+  allow_implicit_invocation: false

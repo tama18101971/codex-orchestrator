@@ -1,0 +1,6 @@
+interface:
+  display_name: "OpenRouter key balance"
+  short_description: "Inspect this OpenRouter key's spending limit and remaining USD"
+
+policy:
+  allow_implicit_invocation: false

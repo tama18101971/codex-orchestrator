@@ -2,19 +2,24 @@
 
 [English version](../publishing.md)
 
-Текущая версия — `0.11.1`. При выпуске обновите `VERSION` для установщиков и `SKILL_VERSION` в `orchestrator.py` для журнала. После изменения пакета пересоберите `INSTALL_PROMPT.md` командой `python tests/build_install_prompt.py` и запустите проверки. GitHub Actions проверяет форматы, соответствие промпта дистрибутиву, жизненный цикл установки и тесты исполнения без сетевых запросов. Для тестов нужны Python 3.11+ и PyYAML. Установщикам Python не требуется.
+Текущая версия: `0.12.0`. Укажите одинаковую версию в `VERSION` (для установщиков) и `SKILL_VERSION` в `.agents/skills/orchestrator/scripts/orchestrator.py` (для журнала запусков). Обновите версию в обеих версиях README и руководства по выпуску, внесите согласованные записи в английскую и русскую истории изменений. После последних правок пакета пересоберите **оба** автономных установочных промпта командой `python -B tests/build_install_prompt.py`. Для тестов нужны Python 3.11+ и PyYAML. Установщикам Python не требуется.
 
 ## Локальная проверка перед выпуском
 
 Из корня репозитория в Windows с Windows PowerShell и PowerShell 7:
 
 ```powershell
-python tests/test_runtime.py
-python tests/test_installers.py --shell powershell.exe --other-shell pwsh
-python tests/build_install_prompt.py --check
+python -B tests/test_runtime.py
+python -B tests/test_openrouter_key_balance.py
+python -B tests/test_budget_provider.py
+python -B tests/test_budget_runs.py
+python -B tests/test_planbundle.py
+python -B tests/test_project_planner.py
+python -B tests/test_installers.py --shell powershell.exe --other-shell pwsh
+python -B tests/build_install_prompt.py --check
 ```
 
-Первая команда проверяет протокол и переходы состояний без реального провайдера; вторая устанавливает и удаляет Skill во временных проектах; третья сверяет встроенный пакет с текущими файлами без перегенерации. Проверяйте код завершения каждой команды. Набор платформ CI, включая Unix-установщики, указан в [workflow](../../.github/workflows/test.yml). Успех локальных проверок не подтверждает доступ к конкретной модели и не создаёт релиз.
+Тесты исполнения и скиллов используют фикстуры или локальные заглушки и не обращаются к платным провайдерам. Тесты установки работают во временных проектах; проверка промптов сравнивает оба встроенных пакета с исходниками, ничего не перезаписывая. Проверьте код завершения каждой команды. [CI](../../.github/workflows/test.yml) запускает эти проверки на Windows, Linux и macOS. Перед созданием тега проверьте CI именно для отмечаемого коммита, а результат проверки в самом Codex укажите отдельно. Успешный CI не подтверждает доступ к конкретной модели.
 
 ## Проверка документации
 

@@ -4,6 +4,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import tempfile
 import tomllib
@@ -18,6 +19,12 @@ PACKAGE = Path(__file__).resolve().parents[1]
 SKILL = Path(".agents/skills/orchestrator")
 PAYLOAD = [SKILL / name for name in ("SKILL.md", "agents/openai.yaml", "references/models.md")]
 PAYLOAD += [SKILL / "scripts" / name for name in ("orchestrator.py", "provider.py", "workspace.py")]
+BALANCE = Path(".agents/skills/openrouter-key-balance")
+PAYLOAD += [BALANCE / name for name in ("SKILL.md", "agents/openai.yaml", "scripts/check_balance.py")]
+PLANBUNDLE = SKILL / "scripts/planbundle.py"
+PAYLOAD.append(PLANBUNDLE)
+PLANNER = Path(".agents/skills/project-planner")
+PAYLOAD += [PLANNER / name for name in ("SKILL.md", "agents/openai.yaml", "scripts/planner.py")]
 STATE = Path(".codex-orchestrator")
 MANIFEST = STATE / "manifest"
 BEGIN = b"<!-- codex-orchestrator:begin -->"
@@ -100,6 +107,8 @@ class InstallTests(unittest.TestCase):
         self.command("uninstall")
         self.assertFalse((self.project / "AGENTS.md").exists())
         self.assertFalse((self.project / SKILL).exists())
+        self.assertFalse((self.project / PLANNER).exists())
+        self.assertFalse((self.project / BALANCE).exists())
         self.assertFalse((self.project / MANIFEST).exists())
         removed = snapshot(self.project)
         self.command("uninstall")
@@ -153,24 +162,137 @@ class InstallTests(unittest.TestCase):
         self.command("uninstall", package=version_next)
         self.assertEqual(instructions.read_bytes(), b"# User file")
 
+    def remove_fixture_planner(self):
+        for relative in PAYLOAD[10:]:
+            (self.project / relative).unlink()
+        for directory in ("scripts", "agents", "."):
+            (self.project / PLANNER / directory).rmdir()
+
     def test_upgrade_v1_and_keep_history(self):
         self.command()
         manifest = self.project / MANIFEST
         lines = manifest.read_bytes().splitlines()[:7]
         lines[:2] = [b"codex-orchestrator/1", b"version 0.1.0"]
         manifest.write_bytes(b"\n".join(lines) + b"\n")
-        for path in PAYLOAD[3:]:
+        self.remove_fixture_planner()
+        for path in PAYLOAD[3:10]:
             (self.project / path).unlink()
+        for directory in ("scripts", "agents", "."):
+            (self.project / BALANCE / directory).rmdir()
         journal = self.write(STATE / "stats/usage.jsonl", b"existing history")
-        conflict = self.write(PAYLOAD[-1], b"unmanaged")
+        conflict = self.write(BALANCE / "scripts/check_balance.py", b"unmanaged")
         self.command(fails=True)
         self.assertEqual(conflict.read_bytes(), b"unmanaged")
         conflict.unlink()
+        conflict.parent.rmdir()
+        (self.project / BALANCE).rmdir()
         self.command()
         self.assert_installed()
-        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/2\n"))
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/5\n"))
         self.command("uninstall")
         self.assertEqual(journal.read_bytes(), b"existing history")
+
+    def legacy_v2(self):
+        # Positional v2 records have six hashes and do not own any sibling skill.
+        self.command()
+        manifest = self.project / MANIFEST
+        lines = manifest.read_bytes().splitlines()[:10]
+        lines[:2] = [b"codex-orchestrator/2", b"version 0.11.1"]
+        manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_planner()
+        for path in PAYLOAD[6:10]:
+            (self.project / path).unlink()
+        for directory in ("scripts", "agents", "."):
+            (self.project / BALANCE / directory).rmdir()
+
+    def test_v3_planbundle_upgrade_and_cross_shell_removal(self):
+        instructions = self.write("AGENTS.md", b"# User instructions\r\n")
+        original = instructions.read_bytes()
+        self.command()
+        manifest = self.project / MANIFEST
+        lines = manifest.read_bytes().splitlines()[:13]  # 4 metadata + 9 positional hashes.
+        lines[0] = b"codex-orchestrator/3"
+        manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_planner()
+        adapter = self.project / PLANBUNDLE
+        adapter.write_bytes(b"# Unmanaged adapter, not owned by v3.")
+        other = OTHER_SHELL or SHELL
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other, fails=True)
+        self.command(shell=other, fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        adapter.unlink()
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other)
+        self.assertEqual(snapshot(self.project), before)
+        self.command(shell=other)
+        self.assert_installed()
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/5\n"))
+        self.assertEqual(len(manifest.read_bytes().splitlines()), 17)
+        self.command("uninstall")
+        self.assertFalse(adapter.exists())
+        self.assertEqual(instructions.read_bytes(), original)
+
+    def legacy_v4(self):
+        self.command()
+        manifest = self.project / MANIFEST
+        lines = manifest.read_bytes().splitlines()[:14]
+        lines[0] = b"codex-orchestrator/4"
+        manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_planner()
+
+    def test_v4_planner_upgrade_and_independent_removal(self):
+        agents = self.write("AGENTS.md", b"# User rules\r\n")
+        other = OTHER_SHELL or SHELL
+        self.legacy_v4()
+        custom = self.write(PLANNER / "my-notes.md", b"unmanaged")
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other, fails=True)
+        self.command(shell=other, fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        self.command("uninstall", shell=other)
+        self.assertEqual(custom.read_bytes(), b"unmanaged")
+        custom.unlink()
+        (self.project / PLANNER).rmdir()
+        self.legacy_v4()
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other)
+        self.assertEqual(snapshot(self.project), before)
+        self.command(shell=other)
+        self.assert_installed()
+        draft = self.write(STATE / "planning/keep.json", b"local draft")
+        self.command("uninstall")
+        self.assertEqual(draft.read_bytes(), b"local draft")
+        self.assertEqual(agents.read_bytes(), b"# User rules\r\n")
+        self.assertFalse((self.project / PLANNER).exists())
+
+    def test_v2_upgrade_and_unrelated_skill_ownership(self):
+        self.legacy_v2()
+        custom = self.write(BALANCE / "notes.md", b"independent user skill")
+        before = snapshot(self.project)
+        self.command(fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        self.command("uninstall")
+        self.assertEqual(custom.read_bytes(), b"independent user skill")
+        before = snapshot(self.project)
+        self.command(fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        custom.unlink()
+        (self.project / BALANCE).rmdir()
+        self.legacy_v2()
+        before = snapshot(self.project)
+        self.command(dry=True)
+        self.assertEqual(snapshot(self.project), before)
+        self.command()
+        self.assert_installed()
+        modified = self.write(BALANCE / "scripts/check_balance.py", b"local modification")
+        before = snapshot(self.project)
+        self.command(fails=True)
+        self.command("uninstall", fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        modified.write_bytes((PACKAGE / BALANCE / "scripts/check_balance.py").read_bytes())
+        self.command("uninstall")
+        self.assertFalse((self.project / BALANCE).exists())
 
     def test_missing_package_file_and_operation_lock(self):
         partial = self.temp / "partial distribution"
@@ -244,12 +366,21 @@ class InstallTests(unittest.TestCase):
 
     def test_standalone_prompt_installation(self):
         distribution = self.temp / "prompt package"
-        with ZipFile(BytesIO(checked_payload())) as archive:
+        payload = checked_payload()
+        self.assertEqual(payload, checked_payload("ru"))
+        with ZipFile(BytesIO(payload)) as archive:
             archive.extractall(distribution)
         self.command(package=distribution, dry=True)
         self.assertEqual(snapshot(self.project), {})
         self.command(package=distribution)
         self.assert_installed(distribution)
+        # Smoke-test the extracted sibling import, without provider access or bytecode files.
+        result = subprocess.run(
+            [sys.executable, "-B", str(self.project / PLANNER / "scripts/planner.py"), "--help"],
+            cwd=self.project, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"review", result.stdout)
         self.command("uninstall", package=distribution)
         self.assertFalse((self.project / MANIFEST).exists())
 
@@ -264,6 +395,16 @@ class InstallTests(unittest.TestCase):
         self.assertIs(config["policy"]["allow_implicit_invocation"], False)
         self.assertTrue(config["interface"]["display_name"])
         self.assertTrue((self.project / PAYLOAD[2]).is_file())
+        balance = (self.project / BALANCE / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(yaml.safe_load(balance.split("---\n", 2)[1])["name"], "openrouter-key-balance")
+        ui = yaml.safe_load((self.project / BALANCE / "agents/openai.yaml").read_text(encoding="utf-8"))
+        self.assertIs(ui["policy"]["allow_implicit_invocation"], False)
+        self.assertIn((BALANCE / "SKILL.md").as_posix(), (self.project / "AGENTS.md").read_text(encoding="utf-8"))
+        planner = (self.project / PLANNER / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(yaml.safe_load(planner.split("---\n", 2)[1])["name"], "project-planner")
+        planner_ui = yaml.safe_load((self.project / PLANNER / "agents/openai.yaml").read_text(encoding="utf-8"))
+        self.assertIs(planner_ui["policy"]["allow_implicit_invocation"], False)
+        self.assertIn((PLANNER / "SKILL.md").as_posix(), (self.project / "AGENTS.md").read_text(encoding="utf-8"))
         self.assertIn(str(PAYLOAD[0].as_posix()), (self.project / "AGENTS.md").read_text(encoding="utf-8"))
         self.assertTrue(tomllib.loads((self.home / "config.toml").read_text())["model"])
         workflow = yaml.safe_load((PACKAGE / ".github/workflows/test.yml").read_text())
