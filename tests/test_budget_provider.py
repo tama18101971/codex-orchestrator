@@ -193,46 +193,60 @@ class BudgetTransport(unittest.TestCase):
             self.assertEqual(row["requests_started"], 1)
 
     def test_active_poll_pauses_and_settles_inflight_request(self):
-        # Exercise the watcher and POST handler directly. Other cases cover
-        # loopback HTTP; OS networking should not control this test's ordering.
-        guard, env, row = p.BudgetGuard(dict(CFG, poll_seconds=1)), {}, {}
-        began, complete = threading.Event(), threading.Event()
+        # Start the real watcher only once the real POST handler reaches the
+        # upstream response. The gate's admission read must happen first.
+        row, observations = {}, []
+        guard = p.BudgetGuard(dict(CFG, poll_seconds=1), row)
+        metrics = p.RelayMetrics(row, None)
         conn = fake_connection()
+        conn.sock = None
+        server = SimpleNamespace(authorization=b"Bearer local-fixture", model=MODEL, endpoint=None,
+                                 mismatch=False, budget_guard=guard, deadline=time.monotonic() + 15,
+                                 stats=row, metrics=metrics, network_error=None)
 
-        def response():
-            began.set()
-            self.assertTrue(complete.wait(20), "test never released the upstream response")
-            return SimpleNamespace(status=200, getheader=lambda *_: None, readline=lambda *_: b"")
-
-        def request(server):
+        def request():
             body = json.dumps({"model": MODEL}).encode()
             return SimpleNamespace(server=server, connection=Mock(), path="/v1/responses", rfile=BytesIO(body),
-                                   headers={"Authorization": "Bearer " + env[p.KEY], "Content-Length": str(len(body))},
+                                   headers={"Authorization": "Bearer local-fixture", "Content-Length": str(len(body))},
                                    send_response=Mock(), send_error=Mock(), send_header=Mock(),
                                    end_headers=Mock(), wfile=BytesIO())
 
-        conn.getresponse.side_effect = response
-        with patch.dict(os.environ, {p.KEY: KEY}), patch.object(p, "upstream", return_value=conn), \
-                patch.object(p, "_key_observation", side_effect=lambda: reading("0" if began.is_set() else "9")), \
-                p.route(dict(model=MODEL), env, row, time.monotonic() + 30, guard) as (_, server), \
-                ThreadPoolExecutor(1) as pool:
-            first = request(server)
-            client = pool.submit(p.RoutedResponses.do_POST, first)
-            try:
-                if not began.wait(8):
-                    if client.done():
-                        client.result()
-                    self.fail("POST handler did not reach the upstream response")
-                self.assertTrue(guard.paused.wait(8))
+        in_response = threading.Event()
+
+        def read_balance():
+            value = "0" if in_response.is_set() else "9"
+            observations.append(value)
+            return reading(value)
+
+        with patch.dict(os.environ, {p.KEY: KEY}), patch.object(p, "upstream", new=lambda _: conn), \
+                patch.object(p, "_key_observation", new=read_balance), ThreadPoolExecutor(1) as pool:
+            def response():
+                self.assertEqual(observations, ["9"], "admission must have read the balance once")
+                self.assertEqual(metrics.active[1]["phase"], "headers")
+                self.assertFalse(guard.paused.is_set())
+                in_response.set()
+                pool.submit(guard.watch).result(timeout=4)
+                self.assertEqual(observations, ["9", "0"], "exactly one in-flight poll must see the lower balance")
+                self.assertTrue(guard.paused.is_set())
                 self.assertEqual(guard.detail["reason"], "reserve_reached")
-                later = request(server)
+                later = request()
                 p.RoutedResponses.do_POST(later)
                 later.send_error.assert_called_once_with(402, "Request not forwarded")
                 conn.request.assert_called_once()
+                self.assertEqual(observations, ["9", "0"], "denied POST must not trigger another balance lookup")
+                return SimpleNamespace(status=200, getheader=lambda *_: None, readline=lambda *_: b"")
+
+            conn.getresponse.side_effect = response
+            first = request()
+            try:
+                p.RoutedResponses.do_POST(first)
+                self.assertTrue(in_response.is_set(),
+                                f"initial POST did not reach upstream: rejected={first.send_error.call_args}, "
+                                f"observations={observations}, pause={guard.detail}, relay={server.network_error}")
+                first.send_response.assert_called_once_with(200)
             finally:
-                complete.set()
-            client.result(timeout=5)
-            first.send_response.assert_called_once_with(200)
+                guard.stop()
+                metrics.close("budget_pause")
         self.assertEqual(row["requests_started"], 1)
         self.assertEqual(row["responses_interrupted"], 1)
 
