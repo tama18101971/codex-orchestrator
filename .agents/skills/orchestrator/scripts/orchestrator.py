@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -1107,6 +1108,7 @@ def external(root, folder, state, row, timeout, tools):
         if sandbox.is_relative_to(root):
             raise Failure("temporary_directory_inside_project")
         ws.copy(work if work.exists() else base, sandbox)
+        before_excluded = ws.excluded_writes(sandbox)
         progress = sandbox / PROGRESS
         if progress.exists() or (not state["readonly"] and (sandbox / NOTES).exists()):
             raise Failure("checklist_conflict")
@@ -1137,20 +1139,43 @@ def external(root, folder, state, row, timeout, tools):
                 ws.child(sandbox, NOTES).unlink(missing_ok=True)
                 try:
                     done, fixed = read_checklist(sandbox, state)
-                except (Failure, OSError, UnicodeError):
-                    if not budget_stopping:
+                except (Failure, OSError, UnicodeError) as exc:
+                    if isinstance(exc, Failure) and exc.code != "invalid_checklist":
                         raise
+                    if not budget_stopping:
+                        row["checklist_invalid"] = True
                     done, fixed = last_checklist(state)
                 if state.get("findings"):
                     state["fix_done"] = fixed
-                progress.unlink(missing_ok=budget_stopping)
+                progress_path = ws.child(sandbox, PROGRESS)
+                if progress_path.is_dir():
+                    shutil.rmtree(progress_path)
+                else:
+                    progress_path.unlink(missing_ok=True)
+            after_excluded = ws.excluded_writes(sandbox)
+            ignored_writes = sorted(f for f, meta in after_excluded.items() if before_excluded.get(f) != meta)
+            if ignored_writes:
+                row.update(ws.summarize_ignored_writes(ignored_writes))
             candidate = ws.child(folder, f"candidate-{state['attempt']}")
             try:
                 ws.copy(sandbox, candidate)
             except OSError as exc:
                 raise Failure("snapshot_io", snapshot_io_detail("copy_candidate", exc)) from None
+            if not state["readonly"] and scope and ignored_writes:
+                excluded_dir = ws.child(folder, f"excluded-{state['attempt']}")
+                preserved = ws.preserve_excluded(
+                    sandbox, excluded_dir, scope, ignored_writes,
+                    project_root=root, excluded_meta=after_excluded,
+                )
+                if preserved:
+                    row["excluded_writes"] = preserved
+                    row["excluded_path"] = (
+                        f"{ws.STATE}/runs/{state['id']}/{state['stage'] + 1}/excluded-{state['attempt']}"
+                    )
             publish_candidate(folder, candidate, state, row)
-            state["changes"] = ws.changes(folder, [] if state["readonly"] else scope, work_name(state))
+            state["changes"] = ws.changes(
+                folder, [] if state["readonly"] else scope, work_name(state), project_root=root
+            )
             state["done"] = done
             row.update(files=len(state["changes"]["paths"]), added=state["changes"]["added"],
                        removed=state["changes"]["removed"])
@@ -1233,8 +1258,10 @@ def verify_pause(root, folder, state):
     else:
         if work != p["snapshot"] or not p["digest"] or not ws.child(folder, work).is_dir():
             raise Failure("review_changed")
-        if ws.changes(folder, [] if state["readonly"] else stage["scope"], work)["digest"] != p["digest"]:
-            raise Failure("review_changed")
+        if ws.changes(folder, [] if state["readonly"] else stage["scope"], work, project_root=root)["digest"] != p["digest"]:
+            if ("ignored_artifacts" in (state.get("changes") or {})
+                    or ws.changes(folder, [] if state["readonly"] else stage["scope"], work)["digest"] != p["digest"]):
+                raise Failure("review_changed")
 
 
 def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=False):
@@ -1266,7 +1293,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         if "local_verification" in state["report"]:
             raise Failure("already_verified")
         if ((data.get("event") == "start" or data.get("exit_code") == 0)
-                and ws.changes(folder, scope, work_name(state)) != state["changes"]):
+                and ws.matches_reviewed(folder, scope, state["changes"], work_name(state), project_root=root) is None):
             raise Failure("review_changed")
         progress = host_check(state, data)
         persist(root, run, state)
@@ -1284,11 +1311,12 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         if not ws.child(folder, "base").is_dir():
             raise Failure("no_snapshot")
         ws.verify_base(root, folder / "base", included(stage))
-        changes = ws.changes(folder, scope, name)
+        changes = ws.changes(folder, scope, name, project_root=root)
         if not changes["paths"] and (scope or (not local and not state["readonly"])):
             raise Failure("no_changes")
         if phase == "blocked" or local:
-            if changes != state.get("changes"):
+            changes = ws.matches_reviewed(folder, scope, state.get("changes"), name, project_root=root)
+            if changes is None:
                 raise Failure("review_changed")
             report = local_verification(state, data, changes) if local else independent_report(state, data)
             # Older runs have only the original report in state["report"].
@@ -1314,7 +1342,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
     if action == "diff":
         if native:
             raise Failure("use_project_git_diff")
-        return {"diff": ws.diff(folder, review_work(folder, state)).decode("utf-8", "replace")}
+        return {"diff": ws.diff(folder, review_work(folder, state), project_root=root).decode("utf-8", "replace")}
     if action == "accept":
         if phase == "awaiting_verify":
             raise Failure("verify_required", pending(state))
@@ -1486,6 +1514,17 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
     original = report
     if not native:
         report = report.copy()
+        if row.get("checklist_invalid"):
+            issues.append("invalid_checklist")
+        if row.get("excluded_writes"):
+            issues.append("excluded_write")
+        if row.get("ignored_writes"):
+            report["ignored_writes"] = row["ignored_writes"]
+            report["ignored_writes_total"] = row["ignored_writes_total"]
+            if row.get("ignored_writes_truncated"):
+                report["ignored_writes_truncated"] = True
+        if row.get("excluded_path"):
+            report["excluded_path"] = row["excluded_path"]
         for field, kind in (("build", "build"), ("tests", "test")):
             if report[field] == "passed" and not row[kind + "_evidence"]:
                 report[field] = "unverified"
@@ -1508,7 +1547,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
     if not native and any(issue in issues for issue in (
             "no_changes", "no_correction_activity", "unverified_build", "unverified_tests")):
         state["done"] = []
-    elif len(report["done"]) >= len(state["done"]):
+    elif not (not native and "invalid_checklist" in issues) and len(report["done"]) >= len(state["done"]):
         state["done"] = report["done"]
     if issues:
         state["executor_report"] = original

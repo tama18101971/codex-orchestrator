@@ -1846,6 +1846,514 @@ class Runtime(unittest.TestCase):
             self.call("accept")
 
 
+class Stage1Defects(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "project"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        self.file = self.root / "src/main.c"
+        self.file.write_bytes(b"base\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {
+            p.KEY: SECRET, "CODEX_HOME": "wrong"}))
+        self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
+        self.enterContext(patch.object(p, "key_usage", return_value=None))
+        self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.name = ""
+
+    def call(self, action, data=None):
+        return o.handle(self.root, action, self.name, data)
+
+    def start(self, command=None, **extra):
+        data = {"command": command or f"$orchestrator provider=openrouter model={MODEL} effort=high -- work",
+                "scope": ["src/"], **extra}
+        setup = self.call("init", data)
+        self.name = setup["plan"] or setup["id"]
+
+    def _run_with_corrupt_checklist(self, corrupt):
+        self.start(stages=[dict(tasks=["first", "second"], scope=["src/"])])
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        written, captured = __import__("threading").Event(), __import__("threading").Event()
+
+        def checkpoint_once(sandbox, run_folder, state, row, stop, baseline):
+            if not written.wait(5):
+                return
+            try:
+                o.checkpoint(sandbox, run_folder, state, row, baseline, o.activity(sandbox))
+            finally:
+                captured.set()
+
+        def worker(args, prompt, work, env, timeout, stats=None):
+            progress = work / o.PROGRESS
+            progress.write_text(progress.read_text(encoding="utf-8").replace("[ ] T1", "[x] T1"), encoding="utf-8")
+            written.set()
+            self.assertTrue(captured.wait(5))
+            (work / "src/main.c").write_bytes(b"edited\n")
+            corrupt(progress)
+            return 0, events(dict(REPORT, done=[1, 2])), b""
+
+        with patch.object(o, "monitor", checkpoint_once), patch.object(p, "process", side_effect=worker):
+            return self.call("run"), folder
+
+    def test_defect_a_corrupted_checklist_preserves_work_and_blocks(self):
+        def replace_with_dir(path):
+            path.unlink()
+            path.mkdir()
+            (path / "nested.txt").write_text("x", encoding="utf-8")
+
+        cases = [
+            ("extra_line", lambda path: path.write_text(path.read_text(encoding="utf-8") + "extra note\n", encoding="utf-8")),
+            ("deleted", lambda path: path.unlink()),
+            ("bad_encoding", lambda path: path.write_bytes(b"\xff\xfe\x80\x81")),
+            ("directory", replace_with_dir),
+        ]
+        for label, corrupt in cases:
+            with self.subTest(case=label):
+                result, folder = self._run_with_corrupt_checklist(corrupt)
+                self.assertEqual(result["status"], "blocked")
+                self.assertIn("invalid_checklist", result["report"]["issues"])
+                self.assertIn("+edited", self.call("diff")["diff"])
+                self.assertEqual(self.call("status")["done"], [1])
+                self.assertEqual((folder / "work/src/main.c").read_bytes(), b"edited\n")
+                reviewed = self.call("review", {"report": REVIEW})
+                self.assertEqual(reviewed["status"], "review")
+                self.call("fix", {"feedback": "repair checklist"})
+                self.assertEqual(self.call("status")["status"], "ready")
+
+    def test_defect_a_secret_and_symlink_still_rejected(self):
+        self.start()
+        def write_secret(args, prompt, work, *rest):
+            (work / "src/main.c").write_text(SECRET, encoding="utf-8")
+            (work / o.PROGRESS).unlink()
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=write_secret), \
+                self.assertRaisesRegex(p.Failure, "secret_in_workspace"):
+            self.call("run")
+
+        # Verify unsafe_link is never swallowed as invalid_checklist even if OS forbids symlinks.
+        self.start()
+        real_lstat = Path.lstat
+        def fake_lstat(path, *args, **kwargs):
+            meta = real_lstat(path, *args, **kwargs)
+            if path.name == o.PROGRESS:
+                return os.stat_result((0o120777, *meta[1:]))
+            return meta
+        def noop(args, prompt, work, *rest):
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=noop), patch.object(Path, "lstat", fake_lstat), \
+                self.assertRaisesRegex(p.Failure, "unsafe_link"):
+            self.call("run")
+
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "real.md"
+            target.write_text("- [x] T1. work\n", encoding="utf-8")
+            self.start()
+            def link_checklist(args, prompt, work, *rest):
+                progress = work / o.PROGRESS
+                progress.unlink()
+                try:
+                    progress.symlink_to(target)
+                except OSError:
+                    self.skipTest("symlinks unavailable")
+                return 0, events(REPORT), b""
+            with patch.object(p, "process", side_effect=link_checklist), \
+                    self.assertRaisesRegex(p.Failure, "unsafe_link"):
+                self.call("run")
+
+    def test_defect_b_excluded_writes_in_scope_preserved_and_blocked(self):
+        self.assertFalse(ws.eligible("src/secrets_manager.c"))
+        self.assertFalse(ws.eligible("src/build/gen.h"))
+        self.assertFalse(ws.eligible(".env"))
+        self.assertFalse(ws.eligible("credentials.json"))
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        def worker(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / "src/secrets_manager.c").write_text("int init_secrets(void);\n", encoding="utf-8")
+            (work / "src/build").mkdir()
+            (work / "src/build/gen.h").write_text("#define GEN 1\n", encoding="utf-8")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("excluded_write", result["report"]["issues"])
+        self.assertEqual(result["report"]["ignored_writes"], ["src/build/gen.h", "src/secrets_manager.c"])
+        self.assertEqual((folder / "excluded-1/src/secrets_manager.c").read_text(encoding="utf-8"),
+                         "int init_secrets(void);\n")
+        self.assertEqual((folder / "excluded-1/src/build/gen.h").read_text(encoding="utf-8"),
+                         "#define GEN 1\n")
+        self.assertFalse((folder / "work/src/secrets_manager.c").exists())
+        self.assertFalse((folder / "work/src/build/gen.h").exists())
+        self.call("review", {"report": dict(REPORT, summary="Reviewed without excluded files")})
+        self.call("accept")
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        self.assertFalse((self.root / "src/secrets_manager.c").exists())
+        self.assertFalse((self.root / "src/build/gen.h").exists())
+
+    def test_defect_b_secret_in_excluded_in_scope_rejected(self):
+        self.start()
+        def worker(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / "src/secrets_manager.c").write_text(SECRET, encoding="utf-8")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=worker), \
+                self.assertRaisesRegex(p.Failure, "secret_in_workspace"):
+            self.call("run")
+        for path in (self.root / ws.STATE).rglob("*"):
+            if path.is_file():
+                self.assertNotIn(SECRET.encode(), path.read_bytes())
+
+    def test_defect_b_caches_and_tool_dirs_do_not_block(self):
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        def worker(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            for rel in ("__pycache__/mod.pyc", "src/__pycache__/a.pyc", ".pytest_cache/nodeids",
+                        ".git/HEAD", ".agents/extra.md", ".codex/tmp.toml", ".env"):
+                target = work / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("noise", encoding="utf-8")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["report"]["ignored_writes"], [
+            ".agents/", ".codex/", ".env", ".git/",
+            ".pytest_cache/", "__pycache__/", "src/__pycache__/",
+        ])
+        self.assertEqual(result["report"]["ignored_writes_total"], 7)
+        self.assertFalse((folder / "excluded-1").exists())
+
+    def _init_git(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=ws.git_env(), check=True)
+        (self.root / ".gitignore").write_bytes(b"*.o\n")
+        subprocess.run(["git", "add", ".gitignore", "src/main.c"], cwd=self.root, env=ws.git_env(), check=True)
+
+    def test_defect_c_git_ignored_artifacts_filtered_everywhere(self):
+        self._init_git()
+        dep = self.root / "shared.py"
+        dep.write_bytes(b"v1\n")
+        self.start(required_checks={"K": "tests"})
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+
+        def worker(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / "main.o").write_bytes(b"obj")
+            (work / "src/helper.o").write_bytes(b"obj2")
+            return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+
+        with patch.object(p, "check_budget"), patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["status"], "awaiting_verify")
+        changes = result["changes"]
+        self.assertEqual(changes["paths"], ["src/main.c"])
+        self.assertEqual(changes["ignored_artifacts"], ["main.o", "src/helper.o"])
+        self.assertNotIn("main.o", self.call("diff")["diff"])
+        self.assertNotIn("helper.o", self.call("diff")["diff"])
+        # Digest ignores new gitignored artifacts.
+        clean_changes = ws.changes(folder, ["src/"], project_root=self.root)
+        (folder / "work/another.o").write_bytes(b"more")
+        self.assertEqual(ws.changes(folder, ["src/"], project_root=self.root)["digest"], clean_changes["digest"])
+        (folder / "work/another.o").unlink()
+        # verify_pause uses the same filter.
+        state = json.loads((self.root / ws.STATE / "runs" / self.name / "state.json").read_bytes())
+        state["budget_pause"] = dict(stage=0, attempt=1, stage_attempt=1, project_signature=None,
+                                     snapshot="work", digest=changes["digest"], done=state["done"],
+                                     fix_done=state.get("fix_done", []))
+        o.verify_pause(self.root, folder, state)
+        # refresh-base uses the same filter.
+        dep.write_bytes(b"v2\n")
+        refreshed = self.call("refresh-base", dict(digest=changes["digest"], paths=["shared.py"], reason="dep"))
+        self.assertEqual(refreshed["changes"]["ignored_artifacts"], ["main.o", "src/helper.o"])
+        new_digest = refreshed["changes"]["digest"]
+        self.call("host-check", dict(id="K", digest=new_digest, event="start", command="pytest"))
+        self.call("host-check", dict(id="K", digest=new_digest, event="finish", exit_code=0, summary="ok"))
+        self.call("verify", dict(digest=new_digest, reason="ok", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        receipt = self.call("accept")
+        self.assertEqual(receipt["transferred_paths"], ["src/main.c"])
+        self.assertFalse((self.root / "main.o").exists())
+        self.assertFalse((self.root / "src/helper.o").exists())
+
+    def test_defect_c_worker_gitignore_edits_have_no_effect(self):
+        self._init_git()
+        self.start()
+        def try_hide(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / ".gitignore").write_bytes(b"escape.c\n")
+            (work / "escape.c").write_bytes(b"bad\n")
+            (work / "main.o").write_bytes(b"obj")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=try_hide), \
+                self.assertRaises(p.Failure) as err:
+            self.call("run")
+        self.assertEqual(err.exception.code, "outside_scope")
+        self.assertIn("escape.c", err.exception.detail)
+        self.assertNotIn("main.o", err.exception.detail)
+
+    def test_defect_c_non_git_project_unchanged(self):
+        (self.root / ".gitignore").write_bytes(b"*.o\n")
+        self.start()
+        def worker(args, prompt, work, *rest):
+            (work / "main.o").write_bytes(b"obj")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=worker), \
+                self.assertRaisesRegex(p.Failure, "outside_scope"):
+            self.call("run")
+
+    def test_defect_c_existing_tracked_ignored_file_still_tracked(self):
+        self._init_git()
+        tracked = self.root / "src/kept.o"
+        tracked.write_bytes(b"old\n")
+        subprocess.run(["git", "add", "-f", "src/kept.o"], cwd=self.root, env=ws.git_env(), check=True)
+        self.start()
+        def worker(args, prompt, work, *rest):
+            (work / "src/kept.o").write_bytes(b"new\n")
+            return 0, events(REPORT), b""
+        with patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["changes"]["paths"], ["src/kept.o"])
+        self.assertNotIn("ignored_artifacts", result["changes"])
+
+    def test_review1_platformio_and_cargo_artifacts_in_scope_do_not_block(self):
+        (self.root / "fw/src").mkdir(parents=True)
+        (self.root / "fw/src/main.c").write_bytes(b"base\n")
+        self.start(scope=["fw/"])
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+
+        def worker(args, prompt, work, *rest):
+            (work / "fw/src/main.c").write_bytes(b"edited\n")
+            for rel in ("fw/.pio/build/env/firmware.bin", "fw/.pio/core/app.json", "fw/target/debug/app"):
+                target = work / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"artifact")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["report"]["ignored_writes"], ["fw/.pio/", "fw/target/"])
+        self.assertEqual(result["report"]["ignored_writes_total"], 3)
+        self.assertFalse((folder / "excluded-1").exists())
+
+    def test_review1_gitignored_excluded_in_scope_does_not_block_but_private_still_blocks(self):
+        self._init_git()
+        (self.root / ".gitignore").write_bytes(b"*.o\nsrc/build/\nsrc/secrets_manager.c\n")
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+
+        def worker_ignored(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / "src/build").mkdir()
+            (work / "src/build/gen.h").write_text("#define GEN 1\n", encoding="utf-8")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker_ignored):
+            result = self.call("run")
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["report"]["ignored_writes"], ["src/build/gen.h"])
+        self.assertFalse((folder / "excluded-1").exists())
+
+        self.start()
+        folder2 = self.root / ws.STATE / "runs" / self.name / "1"
+
+        def worker_private(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            (work / "src/secrets_manager.c").write_text("int init(void);\n", encoding="utf-8")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker_private):
+            result2 = self.call("run")
+        self.assertEqual(result2["status"], "blocked")
+        self.assertIn("excluded_write", result2["report"]["issues"])
+        self.assertTrue((folder2 / "excluded-1/src/secrets_manager.c").is_file())
+
+    def test_review2_symlink_in_node_modules_and_excluded_paths_do_not_crash(self):
+        (self.root / "fw/src").mkdir(parents=True)
+        (self.root / "fw/src/main.c").write_bytes(b"base\n")
+        self.start(scope=["fw/"])
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        real_lstat = Path.lstat
+        real_os_lstat = os.lstat
+
+        def is_mock_link(path):
+            s = str(path).replace("\\", "/")
+            return s.endswith("fw/node_modules/.bin/cli") or s.endswith("fw/build/sym")
+
+        def fake_lstat(path, *args, **kwargs):
+            meta = real_lstat(path, *args, **kwargs)
+            if is_mock_link(path):
+                return os.stat_result((0o120777, *meta[1:]))
+            return meta
+
+        def fake_os_lstat(path, *args, **kwargs):
+            meta = real_os_lstat(path, *args, **kwargs)
+            if is_mock_link(path):
+                return os.stat_result((0o120777, *meta[1:]))
+            return meta
+
+        def worker(args, prompt, work, *rest):
+            (work / "fw/src/main.c").write_bytes(b"edited\n")
+            for rel in ("fw/node_modules/.bin/cli", "fw/build/sym"):
+                target = work / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("target", encoding="utf-8")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker), \
+                patch.object(Path, "lstat", fake_lstat), patch.object(os, "lstat", fake_os_lstat):
+            result = self.call("run")
+        # fw/node_modules/.bin/cli does not crash or block; fw/build/sym is name-only (not copied).
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["report"]["ignored_writes"], ["fw/build/sym", "fw/node_modules/"])
+        self.assertFalse((folder / "excluded-1").exists())
+
+        # Also test a real OS symlink in git project so check-ignore cannot receive a path behind a link.
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "cli.js"
+            target.write_text("console.log(1)\n", encoding="utf-8")
+            self._init_git()
+            self.start(scope=["fw/"])
+
+            def worker_real_link(args, prompt, work, *rest):
+                (work / "fw/src/main.c").write_bytes(b"edited\n")
+                bin_dir = work / "fw/node_modules/.bin"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                link = bin_dir / "cli"
+                try:
+                    link.symlink_to(target)
+                except OSError:
+                    self.skipTest("symlinks unavailable")
+                return 0, events(REPORT), b""
+
+            with patch.object(p, "process", side_effect=worker_real_link):
+                result_real = self.call("run")
+            self.assertEqual(result_real["status"], "review")
+            self.assertEqual(result_real["report"]["ignored_writes"], ["fw/node_modules/"])
+
+    def test_review3_ignored_writes_capped_and_folded(self):
+        self.start(scope=["fw/", "src/"])
+        (self.root / "fw").mkdir()
+
+        def worker(args, prompt, work, *rest):
+            (work / "src/main.c").write_bytes(b"edited\n")
+            for i in range(120):
+                p_nm = work / f"fw/node_modules/pkg/file_{i}.js"
+                p_nm.parent.mkdir(parents=True, exist_ok=True)
+                p_nm.write_text("x", encoding="utf-8")
+            for i in range(80):
+                (work / f"src/secrets_{i:03d}.c").write_text("int x;\n", encoding="utf-8")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            result = self.call("run")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("excluded_write", result["report"]["issues"])
+        ignored = result["report"]["ignored_writes"]
+        self.assertLessEqual(len(ignored), 50)
+        self.assertEqual(result["report"]["ignored_writes_total"], 200)
+        self.assertTrue(result["report"]["ignored_writes_truncated"])
+        self.assertIn("fw/node_modules/", ignored)
+
+    def test_review4_legacy_v012_review_with_ignored_artifact(self):
+        self._init_git()
+        self.start()
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+        base, work = folder / "base", folder / "work"
+        ws.copy(self.root, base, project=True)
+        ws.copy(base, work)
+        (work / "src/main.c").write_bytes(b"edited\n")
+        (work / "src/helper.o").write_bytes(b"obj\n")
+        # Simulate v0.12.0 state where gitignored src/helper.o was recorded in changes without ignored_artifacts.
+        legacy_changes = ws.changes(folder, ["src/"], project_root=None)
+        self.assertEqual(legacy_changes["paths"], ["src/helper.o", "src/main.c"])
+        self.assertNotIn("ignored_artifacts", legacy_changes)
+        state_path = folder.parent / "state.json"
+        state = json.loads(state_path.read_bytes())
+        state.update(status="review", attempt=1, stage_attempt=1, changes=legacy_changes, report=REPORT, done=[1])
+        ws.save(state_path, state)
+        (work / "src/helper.o").write_bytes(b"tampered\n")
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("accept")
+        (work / "src/helper.o").write_bytes(b"obj\n")
+        receipt = self.call("accept")
+        self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(receipt["transferred_paths"], ["src/helper.o", "src/main.c"])
+        self.assertEqual((self.root / "src/main.c").read_bytes(), b"edited\n")
+        self.assertEqual((self.root / "src/helper.o").read_bytes(), b"obj\n")
+
+    def test_stage1_final1_ignored_artifact_after_review_keeps_state_valid(self):
+        self._init_git()
+        dep = self.root / "shared.py"
+        dep.write_bytes(b"v1\n")
+        (self.root / "fw/src").mkdir(parents=True)
+        (self.root / "fw/src/main.c").write_bytes(b"base\n")
+        self.start(scope=["fw/"], required_checks={"K": "tests"})
+        folder = self.root / ws.STATE / "runs" / self.name / "1"
+
+        def worker(args, prompt, work, *rest):
+            (work / "fw/src/main.c").write_bytes(b"edited\n")
+            return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            initial = self.call("run")
+        saved_changes = initial["changes"]
+        digest = saved_changes["digest"]
+        self.assertNotIn("ignored_artifacts", saved_changes)
+
+        # host-check start -> artifact created -> host-check finish
+        self.call("host-check", dict(id="K", digest=digest, event="start", command="pytest"))
+        (folder / "work/fw/src/a.o").write_bytes(b"obj\n")
+        progress = self.call("host-check", dict(id="K", digest=digest, event="finish", exit_code=0, summary="ok"))
+        self.assertEqual(progress["completed"], ["K"])
+        self.assertEqual(self.call("status")["changes"], saved_changes)
+
+        # verify succeeds and leaves state.changes unchanged
+        verified = self.call("verify", dict(
+            digest=digest, reason="ok", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        self.assertEqual(verified["changes"], saved_changes)
+        self.assertEqual(self.call("status")["changes"], saved_changes)
+
+        # Tampering with a real source file still triggers review_changed on accept
+        (folder / "work/fw/src/main.c").write_bytes(b"tampered\n")
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            self.call("accept")
+        (folder / "work/fw/src/main.c").write_bytes(b"edited\n")
+
+        # accept succeeds with the new ignored artifact present (and does not transfer it)
+        receipt = self.call("accept")
+        self.assertEqual(receipt["transferred_paths"], ["fw/src/main.c"])
+        self.assertFalse((self.root / "fw/src/a.o").exists())
+
+        # refresh-base also ignores newly created ignored artifacts without failing with review_changed
+        self.start(scope=["fw/"], required_checks={"K": "tests"})
+        folder2 = self.root / ws.STATE / "runs" / self.name / "1"
+        def worker2(args, prompt, work, *rest):
+            (work / "fw/src/main.c").write_bytes(b"edited2\n")
+            return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+        with patch.object(p, "process", side_effect=worker2):
+            initial2 = self.call("run")
+        digest2 = initial2["changes"]["digest"]
+        (folder2 / "work/fw/src/a.o").write_bytes(b"obj\n")
+        dep.write_bytes(b"v2\n")
+        refreshed = self.call("refresh-base", dict(digest=digest2, paths=["shared.py"], reason="dep"))
+        self.assertEqual(refreshed["changes"]["paths"], ["fw/src/main.c"])
+        self.assertEqual(refreshed["changes"]["ignored_artifacts"], ["fw/src/a.o"])
+
+    def test_stage1_final2_has_link_component_handles_not_a_directory(self):
+        (self.root / "src/build").write_bytes(b"file-not-dir\n")
+        real_lstat = Path.lstat
+
+        def fake_lstat(path, *args, **kwargs):
+            if str(path).replace("\\", "/").endswith("src/build/gen.h"):
+                raise NotADirectoryError(20, "Not a directory", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", fake_lstat):
+            self.assertFalse(ws._has_link_component(self.root, "src/build/gen.h"))
+
+
 class CatalogNetwork(unittest.TestCase):
     def test_endpoint_check(self):
         model = "z-ai/glm-5.3-flash"

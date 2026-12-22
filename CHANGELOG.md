@@ -2,6 +2,12 @@
 
 [Русская версия](docs/ru/CHANGELOG.md)
 
+## Unreleased
+
+- Preserve the executor's working copy when `WORKER-CHECKLIST.md` is corrupted, missing, unreadable, or replaced by a directory. Restore checkmarks from `last_checklist()`, record the `invalid_checklist` issue, and move the stage to `blocked` so `diff`, `fix`, `review`, and `verify` stay available. `secret_in_workspace` and symlink checks remain enforced.
+- Detect new or modified excluded files written in the executor sandbox and list them in `report.ignored_writes` (folded by cache, artifact, and tool directories and capped at 50 entries, with `ignored_writes_total` and `ignored_writes_truncated` when truncated). Caches (`.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `__pycache__`), artifact/dependency directories (`.pio`, `node_modules`, `.venv`, `target`), and `.git`/`.agents`/`.codex` entries do not block the stage; symlinks and junctions inside excluded paths are never opened or copied (names only), while link checks on transferable files remain enforced. Non-cache, non-artifact excluded files inside `scope` (excluding non-private files ignored by the source project's `.gitignore`, while keeping `PRIVATE` patterns like `src/secrets_manager.c` always blocking) block the stage with `excluded_write`, are checked for `OPENROUTER_API_KEY`, are preserved separately under `excluded-<attempt>/`, and are never transferred to the project.
+- In Git projects, filter new files (absent from `base`) ignored by the source project's rules via `git -C <root> check-ignore -z --stdin` consistently across `review`, `accept`, `diff`, `digest`, `verify_pause`, and `refresh-base`. Report them in `changes.ignored_artifacts` without counting them as changes or transferring them; newly created ignored artifacts after `review` do not invalidate `state.changes` (`paths`, `digest`, `added`, `removed`). Paths crossing symlinks (including `NotADirectoryError` when a file replaces a directory) are skipped before calling `git check-ignore`. Executor edits to `.gitignore` do not affect filtering. Existing v0.12.0 `review`/`awaiting_verify`/`blocked` states created without `ignored_artifacts` remain accepted only when their exact unfiltered snapshot matches `state.changes`. Non-Git projects behave as before.
+
 ## 0.12.0
 
 - Plan software, website and graphics projects with `$project-planner`. Interviews and revisions stay in the repository. PlanBundle v1 separates approval of a revision from preview, import and execution. If the runner cannot enforce a required acceptance check, it refuses the handoff.
