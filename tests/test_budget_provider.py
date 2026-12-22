@@ -295,8 +295,12 @@ class BudgetTransport(unittest.TestCase):
         self.assertEqual(err.exception.code,"budget_pause")
         catalog.assert_not_called()
         cli.assert_not_called()
-        with p.route(dict(model=MODEL), {}, {}, time.monotonic()+1) as old:
-            self.assertEqual(old,(None,None))
+        env = {p.KEY: KEY}
+        with patch.dict(os.environ, {p.KEY: KEY}), \
+                p.route(dict(model=MODEL), env, {}, time.monotonic() + 1) as (url, relay):
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            self.assertIsNotNone(relay)
+            self.assertNotEqual(env[p.KEY], KEY)
 
 
 if __name__ == "__main__":

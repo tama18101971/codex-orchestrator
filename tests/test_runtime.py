@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/orchestrator/scripts"))
@@ -89,6 +90,29 @@ class SandboxProbe(unittest.TestCase):
                     command.assert_called_once()
 
 
+def _stub_unpinned_route(testcase):
+    """Run the real loopback relay, simulating one HTTP 200 for unpinned mock workers."""
+    real_route = p.route
+
+    @contextmanager
+    def wrapped(info, env, stats, deadline, budget_guard=None):
+        with real_route(info, env, stats, deadline, budget_guard) as (url, relay):
+            testcase.assertTrue(url and url.startswith("http://127.0.0.1:"))
+            testcase.assertNotEqual(env.get(p.KEY), SECRET)
+            yield url, relay
+            if "endpoint" not in info and relay is not None:
+                prior = stats.get("provider_seconds")
+                index = relay.metrics.start()
+                if index is not None:
+                    relay.metrics.phase(index, "stream", 200)
+                    relay.metrics.complete(index, None)
+                    relay.metrics.finish(index)
+                if prior is not None:
+                    stats["provider_seconds"] = prior
+
+    return patch.object(p, "route", wrapped)
+
+
 class Runtime(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -101,10 +125,12 @@ class Runtime(unittest.TestCase):
         self.enterContext(patch.object(os, "environ", dict(os.environ) | {
             p.KEY: SECRET, "CODEX_HOME": "wrong", "TOKEN": SECRET}))
         self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.real_which = p.shutil.which
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.usage = self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.probe = self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
         self.sleep = self.enterContext(patch.object(p.time, "sleep"))
+        self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
     def call(self, action, data=None):
@@ -414,7 +440,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=worker):
             digest = self.call("run")["changes"]["digest"]
         common = dict(digest=digest, id="G.full")
-        start = dict(common, event="start", command="pytest -q")
+        start = dict(common, event="start", command="pytest -q", unsandboxed=True)
         end = dict(common, event="finish", exit_code=0, summary="split")
         with self.assertRaisesRegex(p.Failure, "host_command_mismatch"):
             self.call("host-check", dict(start, command="pytest -k small"))
@@ -461,7 +487,7 @@ class Runtime(unittest.TestCase):
             status = self.call("status")
             self.assertEqual((status["attempt"], status["stage_attempt"]), (stage, 1))
             digest = result["changes"]["digest"]
-            start = dict(event="start", digest=digest, id="G.full", command="pytest")
+            start = dict(event="start", digest=digest, id="G.full", command="pytest", unsandboxed=True)
             end = dict(event="finish", digest=digest, id="G.full", summary="passed", exit_code=0,
                        warnings=stage, warning_categories={"Qt": stage})
             verify = dict(digest=digest, checks=["recorded"], reason="host", report=dict(REPORT, build="skipped"))
@@ -498,7 +524,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=self.fake):
             digest = self.call("run")["changes"]["digest"]
         common = dict(digest=digest, id="K.target")
-        start = dict(common, event="start", command="pytest")
+        start = dict(common, event="start", command="pytest", unsandboxed=True)
         failed = dict(common, event="finish", exit_code=1, summary="60 passed, 3 failed, 4 errors",
                       passed=60, failed=3, errors=4, deselected=2)
         self.call("host-check", start)
@@ -526,7 +552,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=self.fake):
             digest = self.call("run")["changes"]["digest"]
         common = dict(digest=digest, id="K.target")
-        start = dict(common, event="start", command="pytest")
+        start = dict(common, event="start", command="pytest", unsandboxed=True)
         end = dict(common, event="finish", exit_code=0, summary="10 passed", passed=10, deselected=2)
         self.call("host-check", start)
         with self.assertRaisesRegex(p.Failure, "invalid_collection"):
@@ -556,7 +582,7 @@ class Runtime(unittest.TestCase):
         self.start(required_checks={"K": "tests"})
         with patch.object(p, "process", side_effect=self.fake):
             digest = self.call("run")["changes"]["digest"]
-        self.call("host-check", dict(event="start", id="K", digest=digest, command="pytest"))
+        self.call("host-check", dict(event="start", id="K", digest=digest, command="pytest", unsandboxed=True))
         with self.assertRaisesRegex(p.Failure, "invalid_local_checks"):
             self.call("host-check", dict(event="finish", id="K", digest=digest, exit_code=0,
                                          summary="invalid", native_crash=True))
@@ -568,7 +594,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=self.fake):
             current = self.call("run")["changes"]["digest"]
         report = self.call("verify", dict(digest=current, reason="K rerun", report=dict(REPORT, build="skipped"),
-            checks=[dict(id="K", kind="tests", command="pytest", exit_code=0, summary="passed")]))["report"]
+            checks=[dict(id="K", kind="tests", command="pytest", exit_code=0, summary="passed", unsandboxed=True)]))["report"]
         saved = json.loads((self.root / report["verify_report"]).read_bytes())
         self.assertEqual(saved["previous_runs"], state["past_host_logs"])
         self.call("accept")
@@ -585,7 +611,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=self.fake):
             old = self.call("run")["changes"]
         common = dict(id="G.full", digest=old["digest"])
-        start = dict(common, event="start", command="pytest")
+        start = dict(common, event="start", command="pytest", unsandboxed=True)
         end = dict(common, event="finish", exit_code=0, summary="75 passed")
         self.call("host-check", start)
         self.call("host-check", end)
@@ -661,7 +687,7 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.call("status"), before)
             self.assertEqual((folder / "base/shared.py").read_bytes(), b"old\n")
         self.file.write_bytes(b"dirty\n")
-        self.call("host-check", dict(event="start", digest=old["digest"], id="K", command="pytest"))
+        self.call("host-check", dict(event="start", digest=old["digest"], id="K", command="pytest", unsandboxed=True))
         with self.assertRaisesRegex(p.Failure, "host_check_active"):
             self.call("refresh-base", refresh)
         self.call("host-check", dict(event="finish", digest=old["digest"], id="K", exit_code=1, summary="failed"))
@@ -708,10 +734,10 @@ class Runtime(unittest.TestCase):
         with self.assertRaisesRegex(p.Failure, "verify_required"):
             self.call("accept")
         payload = dict(digest=initial["changes"]["digest"], reason="host", report=dict(REPORT, build="skipped"),
-                       checks=[dict(id="G.focus", kind="tests", command="pytest", exit_code=0, summary="1 passed")])
+                       checks=[dict(id="G.focus", kind="tests", command="pytest", exit_code=0, summary="1 passed", unsandboxed=True)])
         with self.assertRaisesRegex(p.Failure, "missing_required_checks"):
             self.call("verify", payload)
-        payload["checks"].append(dict(id="K.lint", kind="other", command="ruff check", exit_code=0, summary="ok"))
+        payload["checks"].append(dict(id="K.lint", kind="other", command="ruff check", exit_code=0, summary="ok", unsandboxed=True))
         self.assertEqual(self.call("verify", payload)["pending_verify"], {})
         self.assertEqual(self.call("status")["pending_verify"], {})
         self.assertEqual(self.call("accept")["status"], "complete")
@@ -1514,7 +1540,7 @@ class Runtime(unittest.TestCase):
         digest = refreshed["changes"]["digest"]
         self.assertEqual((folder / "candidate-1/shared.py").read_bytes(), dependency.read_bytes())
         check = dict(id="K", digest=digest)
-        self.call("host-check", dict(check, event="start", command="pytest"))
+        self.call("host-check", dict(check, event="start", command="pytest", unsandboxed=True))
         self.call("host-check", dict(check, event="finish", exit_code=0, summary="75 passed"))
         verified = self.call("verify", dict(digest=digest, reason="host", checks=["recorded"],
                                            report=dict(REPORT, build="skipped")))
@@ -1577,7 +1603,7 @@ class Runtime(unittest.TestCase):
         with self.assertRaisesRegex(p.Failure, "verify_required"):
             self.call("accept")
         digest = reviewed["changes"]["digest"]
-        self.call("host-check", dict(id="G", digest=digest, event="start", command="pytest"))
+        self.call("host-check", dict(id="G", digest=digest, event="start", command="pytest", unsandboxed=True))
         self.call("host-check", dict(id="G", digest=digest, event="finish", exit_code=0, summary="75 passed"))
         self.call("verify", dict(digest=digest, reason="independent", checks=["recorded"],
                                  report=dict(REPORT, build="skipped")))
@@ -1726,7 +1752,7 @@ class Runtime(unittest.TestCase):
         run = self.blocked_stage(original)
         before = self.call("status")
         payload = dict(digest=before["changes"]["digest"], reason="Venv inaccessible in worker isolation",
-                       report=REVIEW, checks=[
+                       report=REVIEW, unsandboxed=True, checks=[
                            dict(kind="tests", command="python -m pytest -q", exit_code=0, summary="193 passed"),
                            dict(kind="other", command="ruff check src", exit_code=0, summary="All checks passed"),
                        ])
@@ -1743,7 +1769,8 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.call("status"), before)
             review = self.call("verify", payload)
             evidence = review["report"]["local_verification"]
-            self.assertEqual(evidence, {key: payload[key] for key in ("digest", "reason", "checks")})
+            expected_checks = [dict(c, self_reported=True, unsandboxed=True) for c in payload["checks"]]
+            self.assertEqual(evidence, dict(digest=payload["digest"], reason=payload["reason"], checks=expected_checks))
             saved = self.call("status")
             self.assertEqual(saved["report"], review["report"])
             self.assertEqual(saved["corrections"], before["corrections"])
@@ -1770,7 +1797,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(initial["status"], "review")
         result = self.call("verify", dict(
             digest=initial["changes"]["digest"], reason="Host-only tests",
-            report=dict(original, tests="passed"), checks=[
+            report=dict(original, tests="passed"), unsandboxed=True, checks=[
                 dict(kind="tests", command="pytest", exit_code=0, summary="1 passed")]))
         self.assertEqual(result["executor_report"], original)
         self.assertEqual(self.call("accept")["status"], "complete")
@@ -1858,9 +1885,11 @@ class Stage1Defects(unittest.TestCase):
         self.enterContext(patch.object(os, "environ", dict(os.environ) | {
             p.KEY: SECRET, "CODEX_HOME": "wrong"}))
         self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.real_which = p.shutil.which
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
     def call(self, action, data=None):
@@ -2068,7 +2097,7 @@ class Stage1Defects(unittest.TestCase):
         refreshed = self.call("refresh-base", dict(digest=changes["digest"], paths=["shared.py"], reason="dep"))
         self.assertEqual(refreshed["changes"]["ignored_artifacts"], ["main.o", "src/helper.o"])
         new_digest = refreshed["changes"]["digest"]
-        self.call("host-check", dict(id="K", digest=new_digest, event="start", command="pytest"))
+        self.call("host-check", dict(id="K", digest=new_digest, event="start", command="pytest", unsandboxed=True))
         self.call("host-check", dict(id="K", digest=new_digest, event="finish", exit_code=0, summary="ok"))
         self.call("verify", dict(digest=new_digest, reason="ok", checks=["recorded"], report=dict(REPORT, build="skipped")))
         receipt = self.call("accept")
@@ -2303,7 +2332,7 @@ class Stage1Defects(unittest.TestCase):
         self.assertNotIn("ignored_artifacts", saved_changes)
 
         # host-check start -> artifact created -> host-check finish
-        self.call("host-check", dict(id="K", digest=digest, event="start", command="pytest"))
+        self.call("host-check", dict(id="K", digest=digest, event="start", command="pytest", unsandboxed=True))
         (folder / "work/fw/src/a.o").write_bytes(b"obj\n")
         progress = self.call("host-check", dict(id="K", digest=digest, event="finish", exit_code=0, summary="ok"))
         self.assertEqual(progress["completed"], ["K"])
@@ -2352,6 +2381,591 @@ class Stage1Defects(unittest.TestCase):
 
         with patch.object(Path, "lstat", fake_lstat):
             self.assertFalse(ws._has_link_component(self.root, "src/build/gen.h"))
+
+
+class Stage2Defects(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "project"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        (self.root / "src/main.c").write_bytes(b"base\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {
+            p.KEY: SECRET, "CODEX_HOME": "wrong"}))
+        self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.real_which = p.shutil.which
+        self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
+        self.enterContext(patch.object(p, "key_usage", return_value=None))
+        self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(patch.object(p.time, "sleep"))
+
+    def test_defect_e_unpinned_unguarded_run_uses_relay_and_ephemeral_token(self):
+        seen = []
+
+        def local(args, prompt, work, env, timeout, stats=None):
+            seen.append((env.get(p.KEY), [a for a in args if ".base_url=" in a]))
+            self.assertNotEqual(env.get(p.KEY), SECRET)
+            base_arg = next(a.split("=", 1)[1] for a in args if ".base_url=" in a)
+            base = json.loads(base_arg)
+            self.assertTrue(base.startswith("http://127.0.0.1:"))
+            req = Request(base + "/responses", json.dumps({"model": MODEL, "provider": {"only": ["bad"]}}).encode(),
+                          {"Authorization": "Bearer " + env[p.KEY]})
+            with urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                resp.read()
+            (work / "src/main.c").write_bytes(b"edited\n")
+            return 0, events(REPORT), b""
+
+        conn = unittest.mock.Mock()
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = None
+        response.readline.side_effect = [
+            b'data: {"type":"response.completed","response":{}}\n', b""
+        ]
+        setup = o.handle(self.root, "init", "", {
+            "command": f"$orchestrator provider=openrouter model={MODEL} -- work", "scope": ["src/"]})
+        with patch.object(p, "upstream", return_value=conn), patch.object(p, "process", side_effect=local):
+            result = o.handle(self.root, "run", setup["id"])
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(len(seen), 1)
+        sent_body = json.loads(conn.request.call_args.args[2])
+        self.assertNotIn("provider", sent_body)
+        self.assertEqual(conn.request.call_args.args[3]["Authorization"], "Bearer " + SECRET)
+        self.assertEqual(result["metrics"]["requests_started"], 1)
+        self.assertEqual(result["metrics"]["routed_ok"], 1)
+        self.assertEqual(result["metrics"]["responses_completed"], 1)
+        self.assertNotIn(SECRET, json.dumps(result))
+
+    def test_defect_e_retries_use_fresh_ephemeral_tokens_without_leaking_key(self):
+        tokens = []
+
+        def local(args, prompt, work, env, timeout, stats=None):
+            self.assertNotEqual(env.get(p.KEY), SECRET)
+            tokens.append(env[p.KEY])
+            if len(tokens) == 1:
+                return 1, b"", b"HTTP 429 rate limit"
+            base = json.loads(next(a.split("=", 1)[1] for a in args if ".base_url=" in a))
+            req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
+                          {"Authorization": "Bearer " + env[p.KEY]})
+            with urlopen(req, timeout=5) as resp:
+                resp.read()
+            (work / "src/main.c").write_bytes(b"edited\n")
+            return 0, events(REPORT), b""
+
+        conn = Mock()
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = None
+        response.readline.side_effect = [
+            b'data: {"type":"response.completed","response":{}}\n', b""
+        ]
+        setup = o.handle(self.root, "init", "", {
+            "command": f"$orchestrator provider=openrouter model={MODEL} -- work", "scope": ["src/"]})
+        with patch.object(p, "upstream", return_value=conn), patch.object(p, "process", side_effect=local):
+            result = o.handle(self.root, "run", setup["id"])
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(len(tokens), 2)
+        self.assertNotEqual(tokens[0], tokens[1])
+        self.assertEqual(result["metrics"]["retries"], 1)
+        self.assertEqual(result["metrics"]["launches"], 2)
+
+    def test_defect_e_unpinned_run_requires_routed_response(self):
+        def silent(args, prompt, work, env, timeout, stats=None):
+            self.assertNotEqual(env.get(p.KEY), SECRET)
+            (work / "src/main.c").write_bytes(b"edited\n")
+            return 0, events(REPORT), b""
+        setup = o.handle(self.root, "init", "", {
+            "command": f"$orchestrator provider=openrouter model={MODEL} -- work", "scope": ["src/"]})
+        with patch.object(p, "process", side_effect=silent), \
+                self.assertRaisesRegex(p.Failure, "request_unconfirmed"):
+            o.handle(self.root, "run", setup["id"])
+
+    def _start_awaiting_verify(self, host_commands=None, environments=None):
+        extra = dict(required_checks={"K.tests": "tests"})
+        if host_commands is not None:
+            extra["host_commands"] = host_commands
+        if environments is not None:
+            extra["environments"] = environments
+        setup = o.handle(self.root, "init", "", {
+            "command": f"$orchestrator provider=openrouter model={MODEL} -- work",
+            "scope": ["src/"], **extra})
+        ident = setup["id"]
+        with _stub_unpinned_route(self), patch.object(p, "process", side_effect=self._edit_worker):
+            result = o.handle(self.root, "run", ident)
+        self.assertEqual(result["status"], "awaiting_verify")
+        return ident, result["changes"]
+
+    def _edit_worker(self, args, prompt, work, env, timeout, stats=None):
+        (work / "src/main.c").write_bytes(b"edited\n")
+        return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
+
+    def test_defect_d_manual_host_check_marked_self_reported(self):
+        ident, changes = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        digest = changes["digest"]
+        o.handle(self.root, "host-check", ident,
+                 dict(event="start", id="K.tests", digest=digest, command="pytest -q", unsandboxed=True))
+        progress = o.handle(self.root, "host-check", ident,
+                            dict(event="finish", id="K.tests", digest=digest, exit_code=0, summary="1 passed"))
+        self.assertTrue(progress["results"]["K.tests"]["self_reported"])
+        self.assertTrue(progress["runs"]["K.tests"][0]["self_reported"])
+
+    def test_defect_d_host_check_run_executes_only_approved_command_in_disposable_copy(self):
+        venv_py = self.root.parent / "fake_venv/Scripts/python.exe"
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.write_bytes(b"")
+        ident, changes = self._start_awaiting_verify(
+            host_commands={"K.tests": "python -m unittest"},
+            environments={"K": str(venv_py)})
+        digest = changes["digest"]
+        folder = self.root / ws.STATE / "runs" / ident / "1"
+        seen = {}
+
+        def fake_sandbox(work, command, tools=(), environments=(), timeout=3600, readonly=False, output_file=None):
+            seen.update(work=work, command=command, tools=tools, environments=environments, readonly=readonly)
+            # Writing an artifact inside the disposable copy must NOT change stage work digest.
+            (work / "build_artifact.tmp").write_bytes(b"noise")
+            return dict(exit_code=0, seconds=0.12, summary="ok (sandbox)", sandbox="mxc")
+
+        with patch.object(p, "run_sandbox_command", side_effect=fake_sandbox):
+            progress = o.handle(self.root, "host-check", ident,
+                                dict(id="K.tests", digest=digest), run_check=True)
+        self.assertEqual(seen["command"], "python -m unittest")
+        self.assertNotEqual(seen["work"].resolve(), (folder / "work").resolve())
+        self.assertIn(str(venv_py), [str(x) for x in seen["environments"]])
+        self.assertFalse((folder / "work/build_artifact.tmp").exists())
+        self.assertEqual(o.handle(self.root, "status", ident)["changes"]["digest"], digest)
+        res = progress["results"]["K.tests"]
+        self.assertFalse(res["self_reported"])
+        self.assertEqual(progress["runs"]["K.tests"][0]["exit_code"], 0)
+        self.assertEqual(progress["runs"]["K.tests"][0]["seconds"], 0.12)
+        self.assertEqual(progress["runs"]["K.tests"][0]["execution"], "sandbox")
+
+    def test_defect_d_host_check_run_refuses_unplanned_or_missing_sandbox(self):
+        ident, changes = self._start_awaiting_verify(host_commands=None)
+        with self.assertRaisesRegex(p.Failure, "host_command_required"):
+            o.handle(self.root, "host-check", ident,
+                     dict(id="K.tests", digest=changes["digest"]), run_check=True)
+
+        ident2, changes2 = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        with patch.object(p, "run_sandbox_command",
+                          side_effect=p.Failure("sandbox_unavailable", {"reason": "mxc_probe_failed"})), \
+                self.assertRaisesRegex(p.Failure, "sandbox_unavailable"):
+            o.handle(self.root, "host-check", ident2,
+                     dict(id="K.tests", digest=changes2["digest"]), run_check=True)
+        self.assertEqual(
+            o.handle(self.root, "status", ident2)["host_progress"]["runs"]["K.tests"][0]["sandbox_error"],
+            "sandbox_unavailable")
+
+    def test_defect_d_cargo_home_exposes_only_registry_git_bin(self):
+        cargo = self.root.parent / "cargo_home"
+        for sub in ("bin", "registry", "git"):
+            (cargo / sub).mkdir(parents=True)
+        (cargo / "credentials.toml").write_text("token=SECRET\n", encoding="utf-8")
+        (cargo / "config.toml").write_text("[net]\n", encoding="utf-8")
+        fs = {}
+        env_args = p.tool_settings(self.root, (cargo,), fs, readonly=False)
+        self.assertNotIn(str(cargo), fs)
+        for sub in ("bin", "registry", "git"):
+            self.assertEqual(fs.get(str(cargo / sub)), "read")
+        self.assertIn("shell_environment_policy.set.CARGO_HOME", env_args)
+        self.assertIn("shell_environment_policy.set.CARGO_TARGET_DIR", env_args)
+
+    def test_defect_d_copy_node_modules_rejects_escaping_symlink(self):
+        nm = self.root.parent / "node_modules"
+        (nm / "pkg").mkdir(parents=True)
+        (nm / "pkg/index.js").write_text("export default 1;\n", encoding="utf-8")
+        dst = self.root.parent / "dst_nm"
+        real_lstat = Path.lstat
+        real_resolve = Path.resolve
+
+        def fake_lstat(path, *args, **kwargs):
+            meta = real_lstat(path, *args, **kwargs)
+            if path.name == "index.js":
+                return os.stat_result((0o120777, *meta[1:]))
+            return meta
+
+        def fake_resolve(path, *args, **kwargs):
+            if path.name == "index.js":
+                return self.root.parent / "outside/evil.js"
+            return real_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", fake_lstat), patch.object(Path, "resolve", fake_resolve), \
+                self.assertRaisesRegex(p.Failure, "unsafe_node_modules_link"):
+            p.copy_node_modules_safe(nm, dst)
+
+    def test_defect_d_run_flag_rejected_for_other_actions(self):
+        proc = subprocess.run([sys.executable, "-I", "-B", o.__file__, "status", "--run"],
+                              cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)["error"], "invalid_flag")
+
+    def test_defect_d_real_sandbox_command_if_codex_available(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-unit-") as td:
+                work = Path(td).resolve()
+                (work / "ok.py").write_text(
+                    "import os, sys; assert 'OPENROUTER_API_KEY' not in os.environ; print('ok')\n", encoding="utf-8")
+                py_cmd = f"& '{sys.executable}' -I -B ok.py" if os.name == "nt" else f"'{sys.executable}' -I -B ok.py"
+                res = p.run_sandbox_command(work, py_cmd, environments=(sys.executable,), timeout=30)
+                self.assertEqual(res["exit_code"], 0)
+                self.assertGreaterEqual(res["seconds"], 0)
+                self.assertEqual(res["sandbox"], "mxc" if os.name == "nt" else "codex")
+                self.assertNotIn(SECRET, res["summary"])
+
+    def test_d_review1_consent_required_and_fallback_history_preserved(self):
+        ident, changes = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        digest = changes["digest"]
+        # Manual start without unsandboxed=true must be refused.
+        with self.assertRaisesRegex(p.Failure, "host_check_consent_required"):
+            o.handle(self.root, "host-check", ident,
+                     dict(event="start", id="K.tests", digest=digest, command="pytest -q"))
+        # Manual verify without sandbox run and without unsandboxed=true must be refused.
+        with self.assertRaisesRegex(p.Failure, "host_check_consent_required"):
+            o.handle(self.root, "verify", ident, dict(
+                digest=digest, reason="manual", report=dict(REPORT, build="skipped"),
+                checks=[dict(id="K.tests", kind="tests", command="pytest -q", exit_code=0, summary="ok")]))
+        # Failed sandbox attempt is recorded in history.
+        with patch.object(p, "run_sandbox_command",
+                          side_effect=p.Failure("sandbox_unavailable", {"reason": "mxc_probe_failed"})), \
+                self.assertRaisesRegex(p.Failure, "sandbox_unavailable"):
+            o.handle(self.root, "host-check", ident, dict(id="K.tests", digest=digest), run_check=True)
+        # Transitioning to unsandboxed host run requires retry_reason and preserves both attempts.
+        with self.assertRaisesRegex(p.Failure, "retry_reason_required"):
+            o.handle(self.root, "host-check", ident,
+                     dict(event="start", id="K.tests", digest=digest, command="pytest -q", unsandboxed=True))
+        o.handle(self.root, "host-check", ident, dict(
+            event="start", id="K.tests", digest=digest, command="pytest -q",
+            unsandboxed=True, retry_reason="User approved unsandboxed fallback"))
+        progress = o.handle(self.root, "host-check", ident, dict(
+            event="finish", id="K.tests", digest=digest, exit_code=0, summary="1 passed"))
+        runs = progress["runs"]["K.tests"]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]["execution"], "sandbox")
+        self.assertEqual(runs[0]["sandbox_error"], "sandbox_unavailable")
+        self.assertTrue(runs[1]["self_reported"])
+        self.assertTrue(runs[1]["unsandboxed"])
+        # Same for host_command_required.
+        ident2, changes2 = self._start_awaiting_verify(host_commands=None)
+        with self.assertRaisesRegex(p.Failure, "host_command_required"):
+            o.handle(self.root, "host-check", ident2, dict(id="K.tests", digest=changes2["digest"]), run_check=True)
+        o.handle(self.root, "host-check", ident2, dict(
+            event="start", id="K.tests", digest=changes2["digest"], command="pytest -q",
+            unsandboxed=True, retry_reason="No host_commands; user approved"))
+        prog2 = o.handle(self.root, "host-check", ident2, dict(
+            event="finish", id="K.tests", digest=changes2["digest"], exit_code=0, summary="ok"))
+        self.assertEqual(len(prog2["runs"]["K.tests"]), 2)
+        self.assertEqual(prog2["runs"]["K.tests"][0]["sandbox_error"], "host_command_required")
+
+    def test_d_review2_cargo_home_bin_only_never_exposes_root(self):
+        cargo = self.root.parent / "custom_cargo_dir"
+        (cargo / "bin").mkdir(parents=True)
+        (cargo / "bin" / ("cargo.exe" if os.name == "nt" else "cargo")).write_bytes(b"")
+        (cargo / "credentials.toml").write_text("token=SECRET\n", encoding="utf-8")
+        fs = {}
+        env_args = p.tool_settings(self.root, (cargo,), fs, readonly=False)
+        self.assertNotIn(str(cargo), fs)
+        self.assertEqual(fs.get(str(cargo / "bin")), "read")
+        self.assertIn("shell_environment_policy.set.CARGO_HOME", env_args)
+
+    def test_d_review3_sandbox_captures_bounded_tail_and_counters(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            ident, changes = self._start_awaiting_verify(
+                host_commands={"K.tests": f"& '{sys.executable}' -I -B src/check_out.py"} if os.name == "nt"
+                else {"K.tests": f"'{sys.executable}' -I -B src/check_out.py"})
+            folder = self.root / ws.STATE / "runs" / ident / "1"
+            (folder / "work/src/check_out.py").write_text(
+                "import sys\n"
+                "for i in range(4000):\n print(f'noise-line-{i:05d}')\n"
+                "print('5 passed, 1 skipped, 2 warnings in 0.12s')\n"
+                "print('FAILURE_TAIL_MARKER')\n"
+                "sys.exit(3)\n", encoding="utf-8")
+            # Recompute digest for this work snapshot.
+            new_changes = ws.changes(folder, ["src/"], project_root=self.root)
+            state_path = folder.parent / "state.json"
+            state = json.loads(state_path.read_bytes())
+            state["changes"] = new_changes
+            ws.save(state_path, state)
+            progress = o.handle(self.root, "host-check", ident,
+                                dict(id="K.tests", digest=new_changes["digest"]), run_check=True)
+            entry = progress["runs"]["K.tests"][0]
+            self.assertEqual(entry["exit_code"], 3)
+            self.assertEqual(entry["passed"], 5)
+            self.assertEqual(entry["skipped"], 1)
+            self.assertEqual(entry["warnings"], 2)
+            self.assertIn("FAILURE_TAIL_MARKER", entry["summary"])
+            log_path = self.root / entry["output_path"]
+            self.assertTrue(log_path.is_file())
+            self.assertLessEqual(log_path.stat().st_size, 16384)
+            self.assertIn("FAILURE_TAIL_MARKER", log_path.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows exit codes in MXC")
+    def test_d_review4_windows_exit_codes_and_chain_real_mxc(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-exit-") as td:
+                work = Path(td).resolve()
+                r7 = p.run_sandbox_command(work, "cmd /c exit 7", timeout=20)
+                self.assertEqual(r7["exit_code"], 7)
+                rcrash = p.run_sandbox_command(work, "cmd /c exit -1073741819", timeout=20)
+                self.assertEqual(rcrash["exit_code"] & 0xffffffff, 0xc0000005)
+                with self.assertRaisesRegex(p.Failure, "unsupported_compound_powershell"):
+                    p.run_sandbox_command(work, "cmd /c exit 7; cmd /c echo ok", timeout=20)
+
+    def test_d_review5_timeout_kills_process_tree_real_mxc(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-tree-") as td:
+                work = Path(td).resolve()
+                marker = work / "heartbeat.txt"
+                child_script = work / "child.py"
+                child_script.write_text(
+                    "import os, pathlib, time\n"
+                    "pathlib.Path('child.pid').write_text(str(os.getpid()))\n"
+                    "for i in range(60):\n"
+                    " pathlib.Path('heartbeat.txt').write_text(str(i))\n"
+                    " time.sleep(0.25)\n", encoding="utf-8")
+                parent_script = work / "parent.py"
+                parent_script.write_text(
+                    "import subprocess, sys, time\n"
+                    "p = subprocess.Popen([sys.executable, '-I', '-B', 'child.py'])\n"
+                    "p.wait()\n", encoding="utf-8")
+                cmd = (f"& '{sys.executable}' -I -B parent.py" if os.name == "nt"
+                       else f"'{sys.executable}' -I -B parent.py")
+                with self.assertRaisesRegex(p.Failure, "host_check_timeout"):
+                    p.run_sandbox_command(work, cmd, environments=(sys.executable,), timeout=2)
+                pid_file = work / "child.pid"
+                self.assertTrue(pid_file.is_file(), "child process did not start before timeout")
+                child_pid = int(pid_file.read_text())
+                import time as _t
+                _t.sleep(0.5)
+                self.assertFalse(o.process_alive(child_pid), f"grandchild PID {child_pid} still alive after timeout")
+
+    def test_d_review6_copy_node_modules_copies_internal_dir_links_and_rejects_cycles(self):
+        nm = self.root.parent / "nm_internal"
+        (nm / "real_pkg").mkdir(parents=True)
+        (nm / "real_pkg/index.js").write_text("export const x = 7;\n", encoding="utf-8")
+        (nm / "alias_pkg").mkdir(parents=True)
+        dst = self.root.parent / "nm_dst"
+        real_lstat = Path.lstat
+        real_resolve = Path.resolve
+
+        def fake_lstat(path, *args, **kwargs):
+            meta = real_lstat(path, *args, **kwargs)
+            if path.name == "alias_pkg":
+                return os.stat_result((0o120777, *meta[1:]))
+            return meta
+
+        def fake_resolve(path, *args, **kwargs):
+            if path.name == "alias_pkg":
+                return real_resolve(nm / "real_pkg")
+            return real_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", fake_lstat), patch.object(Path, "resolve", fake_resolve):
+            p.copy_node_modules_safe(nm, dst)
+        self.assertEqual((dst / "alias_pkg/index.js").read_text(encoding="utf-8"), "export const x = 7;\n")
+
+        # Cycle detection
+        dst2 = self.root.parent / "nm_dst_cycle"
+        def cycle_resolve(path, *args, **kwargs):
+            if path.name == "alias_pkg":
+                return real_resolve(nm)
+            return real_resolve(path, *args, **kwargs)
+        with patch.object(Path, "lstat", fake_lstat), patch.object(Path, "resolve", cycle_resolve), \
+                self.assertRaisesRegex(p.Failure, "node_modules_link_cycle"):
+            p.copy_node_modules_safe(nm, dst2)
+
+    def test_d_final1_bounded_tail_real_formats(self):
+        cases = [
+            (
+                b"test_a ... ok\nRan 4 tests in 0.012s\n\nOK (skipped=1)\n",
+                dict(passed=3, failed=0, errors=0, skipped=1),
+            ),
+            (
+                b"Ran 5 tests in 0.100s\n\nFAILED (failures=2, errors=1, skipped=1)\n",
+                dict(passed=1, failed=2, errors=1, skipped=1),
+            ),
+            (
+                b"==== 5 passed, 1 failed, 2 errors, 1 skipped, 3 deselected, 2 warnings in 0.45s ====\n",
+                dict(passed=5, failed=1, errors=2, skipped=1, deselected=3, warnings=2),
+            ),
+            (
+                b"test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+                dict(passed=4, failed=0, skipped=1),
+            ),
+            (
+                "ℹ pass 3\nℹ fail 1\nℹ skipped 2\n".encode("utf-8"),
+                dict(passed=3, failed=1, skipped=2),
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(expected=expected):
+                tail = p._BoundedTail()
+                # Feed in small chunks splitting across line boundaries.
+                for i in range(0, len(raw), 7):
+                    tail.feed(raw[i:i + 7])
+                _, _, counters = tail.finalize()
+                for key, value in expected.items():
+                    self.assertEqual(counters.get(key), value, (raw, counters))
+
+    def test_d_final2_sandbox_to_host_fallback_is_not_flaky(self):
+        ident, changes = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        digest = changes["digest"]
+        with patch.object(p, "run_sandbox_command",
+                          side_effect=p.Failure("sandbox_unavailable", {"reason": "mxc_probe_failed"})), \
+                self.assertRaisesRegex(p.Failure, "sandbox_unavailable"):
+            o.handle(self.root, "host-check", ident, dict(id="K.tests", digest=digest), run_check=True)
+        o.handle(self.root, "host-check", ident, dict(
+            event="start", id="K.tests", digest=digest, command="pytest -q",
+            unsandboxed=True, retry_reason="User approved host run"))
+        progress = o.handle(self.root, "host-check", ident, dict(
+            event="finish", id="K.tests", digest=digest, exit_code=0, summary="1 passed"))
+        self.assertEqual(len(progress["runs"]["K.tests"]), 2)
+        self.assertFalse(progress["results"]["K.tests"]["flaky"])
+
+        # Same-environment failure followed by success must still be flaky.
+        ident2, changes2 = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        digest2 = changes2["digest"]
+        with patch.object(p, "run_sandbox_command",
+                          return_value=dict(exit_code=1, seconds=0.1, summary="fail", sandbox="mxc")):
+            o.handle(self.root, "host-check", ident2, dict(id="K.tests", digest=digest2), run_check=True)
+        with patch.object(p, "run_sandbox_command",
+                          return_value=dict(exit_code=0, seconds=0.1, summary="pass", sandbox="mxc")):
+            prog2 = o.handle(self.root, "host-check", ident2,
+                             dict(id="K.tests", digest=digest2, retry_reason="rerun"), run_check=True)
+        self.assertTrue(prog2["results"]["K.tests"]["flaky"])
+
+        # Transition from real sandbox exit_code=1 to unsandboxed host pass is not flaky either.
+        ident3, changes3 = self._start_awaiting_verify(host_commands={"K.tests": "pytest -q"})
+        digest3 = changes3["digest"]
+        with patch.object(p, "run_sandbox_command",
+                          return_value=dict(exit_code=1, seconds=0.1, summary="fail", sandbox="mxc")):
+            o.handle(self.root, "host-check", ident3, dict(id="K.tests", digest=digest3), run_check=True)
+        o.handle(self.root, "host-check", ident3, dict(
+            event="start", id="K.tests", digest=digest3, command="pytest -q",
+            unsandboxed=True, retry_reason="User approved host rerun"))
+        prog3 = o.handle(self.root, "host-check", ident3, dict(
+            event="finish", id="K.tests", digest=digest3, exit_code=0, summary="pass"))
+        self.assertEqual(len(prog3["runs"]["K.tests"]), 2)
+        self.assertFalse(prog3["results"]["K.tests"]["flaky"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell AST & stderr behavior in MXC")
+    def test_d_final3_powershell_ast_and_stderr_exit0_real_mxc(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-ps-") as td:
+                work = Path(td).resolve()
+                # Assignment(s) followed by one pipeline (including backtick continuation) pass.
+                bt_cmd = "$env:HC_TEST_VAL = 'ok'\ncmd /c `\necho %HC_TEST_VAL%"
+                self.assertEqual(p.run_sandbox_command(work, bt_cmd, timeout=20)["exit_code"], 0)
+                # 2>&1 + stderr + exit 0 MUST succeed (exit_code == 0)
+                err_cmd = f"& '{sys.executable}' -I -B -c \"import sys; sys.stderr.write('warn\\n'); sys.exit(0)\" 2>&1"
+                self.assertEqual(
+                    p.run_sandbox_command(work, err_cmd, environments=(sys.executable,), timeout=20)["exit_code"], 0)
+                # Unhandled cmdlet error gives nonzero exit code.
+                self.assertNotEqual(
+                    p.run_sandbox_command(work, "Get-Item 'C:\\no_such_path_codex_test_xyz'", timeout=20)["exit_code"], 0)
+
+    def test_d_final4_mixed_utf8_and_cp866_decoding(self):
+        utf8_line = "UTF8: Привет мир".encode("utf-8")
+        oem_line = "OEM: Не удалось выполнить указанную программу".encode("cp866")
+        raw = utf8_line + b"\r\n" + oem_line + b"\n"
+        for fake_os in ("nt", "posix"):
+            with self.subTest(os_name=fake_os), patch.object(p.os, "name", fake_os):
+                decoded = p._decode_output_bytes(raw, oem="cp866")
+                self.assertIn("UTF8: Привет мир", decoded)
+                self.assertIn("OEM: Не удалось выполнить указанную программу", decoded)
+                self.assertNotIn("\ufffd", decoded)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell OEM Cyrillic output in MXC")
+    def test_d_final4_real_mxc_cyrillic_error_readable(self):
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-cyr-") as td:
+                work = Path(td).resolve()
+                log = work / "out.log"
+                res = p.run_sandbox_command(
+                    work, "Get-Item 'C:\\no_such_path_codex_test_xyz'", timeout=20, output_file=log)
+                self.assertNotEqual(res["exit_code"], 0)
+                text = log.read_text(encoding="utf-8")
+                self.assertNotIn("\ufffd", text)
+                self.assertTrue(any("\u0400" <= ch <= "\u04ff" for ch in text) or "Cannot find path" in text, text)
+
+
+    def test_d_stage2_final1_rejects_compound_powershell_before_launch(self):
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell AST check")
+        compound = [
+            "cmd /c exit 7; cmd /c echo ok",
+            "if ($true) { 'a' } else { 'b' }",
+            "foreach ($x in 1..2) { $x }",
+            "try { 'a' } catch { 'b' }",
+            "$r = $(cmd /c echo a; cmd /c echo b)",
+            "& { cmd /c echo a; cmd /c echo b }",
+            "$env:A = '1'; $env:B = '2'",
+        ]
+        real_popen = p.subprocess.Popen
+        def guard_popen(args, *a, **kw):
+            if list(args)[:1] != ["powershell.exe"] or list(args)[-1:] != [p._PS_VALIDATOR]:
+                raise AssertionError(f"Sandbox Popen should not be called: {args!r}")
+            return real_popen(args, *a, **kw)
+        with patch.object(p.shutil, "which", side_effect=self.real_which):
+            try:
+                p.codex_binary()
+            except p.Failure:
+                self.skipTest("codex binary not on PATH")
+            with tempfile.TemporaryDirectory(prefix="hc-rej-") as td:
+                work = Path(td).resolve()
+                for cmd in compound:
+                    with self.subTest(cmd=cmd), patch.object(p.subprocess, "Popen", side_effect=guard_popen):
+                        with self.assertRaisesRegex(p.Failure, "unsupported_compound_powershell"):
+                            p.run_sandbox_command(work, cmd, timeout=10)
+
+    def test_d_stage2_final2_unix_pipeline_shell_command(self):
+        with patch.object(p.os, "name", "posix"):
+            argv = p.sandbox_shell_command("false | true")
+        self.assertIn("pipefail", " ".join(argv))
+        bash = p.shutil.which("bash") or r"E:\Program Files\Git\bin\bash.exe"
+        if Path(bash).is_file():
+            # Verify the shell snippet catches pipeline failure when pipefail is supported.
+            with patch.object(p.os, "name", "posix"):
+                argv = p.sandbox_shell_command("false | true")
+            r = subprocess.run([bash, *argv[1:]], capture_output=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_d_stage2_final4_stub_unpinned_route_preserves_provider_seconds(self):
+        # Simulate Linux high-resolution monotonic clock advancing between start() and finish().
+        ticks = iter([100.0, 100.025])
+        real_mono = p.time.monotonic
+        def advancing_mono():
+            return next(ticks, real_mono())
+        stats = dict(provider_seconds=1.5)
+        with patch.object(p.time, "monotonic", side_effect=advancing_mono), \
+                _stub_unpinned_route(self), \
+                p.route(dict(model=MODEL), {}, stats, real_mono() + 5):
+            pass
+        self.assertEqual(stats["provider_seconds"], 1.5)
 
 
 class CatalogNetwork(unittest.TestCase):

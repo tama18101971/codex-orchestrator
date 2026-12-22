@@ -640,7 +640,12 @@ def host_progress(state):
         last = runs[-1]
         passed = last["exit_code"] == 0
         crashed = any(run["native_crash"] for run in runs)
-        flaky = passed and any(run["exit_code"] != 0 for run in runs)
+        flaky = passed and any(
+            run["exit_code"] != 0 and not run.get("sandbox_error")
+            and run.get("execution") == last.get("execution")
+            and bool(run.get("unsandboxed")) == bool(last.get("unsandboxed"))
+            for run in runs[:-1]
+        )
         warnings = last.get("warnings")
         prior = previous.get(key, {}).get("warnings")
         delta = warnings - prior if warnings is not None and prior is not None else None
@@ -648,8 +653,11 @@ def host_progress(state):
                             retries=len(runs)-1, native_crash=crashed, flaky=flaky,
                             passed=last.get("passed"), warnings=warnings, warning_delta=delta,
                             warning_categories=last.get("warning_categories", {}),
+                            self_reported=bool(last.get("self_reported", last.get("execution") != "sandbox")),
                             requires_attention=bool(not passed or flaky or crashed or warnings))
-        results[key].update({k: last[k] for k in (*TEST_COUNTS, "collected", "parts", "collection_error")
+        results[key].update({k: last[k] for k in (*TEST_COUNTS, "collected", "parts", "collection_error",
+                                                  "execution", "seconds", "sandbox", "unsandboxed",
+                                                  "sandbox_error", "output_path", "output_truncated")
                              if k in last})
     completed = [key for key, result in results.items() if result["status"] == "passed"
                  and (not current or current["id"] != key)]
@@ -670,12 +678,15 @@ def host_check(state, data):
     if data.get("event") == "start":
         if current:
             raise Failure("host_check_active")
+        if data.get("unsandboxed") is not True:
+            raise Failure("host_check_consent_required", key)
         command = data.get("command")
         reason = data.get("retry_reason", "")
         check_command(state, key, command)
         if not isinstance(reason, str) or (key in log["runs"] and not reason.strip()):
             raise Failure("retry_reason_required")
-        log["current"] = dict(id=key, command=command, started_at=provider.utc_now(), retry_reason=reason)
+        log["current"] = dict(id=key, command=command, started_at=provider.utc_now(),
+                              retry_reason=reason, unsandboxed=True)
         if "part_commands" in data:
             parts = data["part_commands"]
             if (not isinstance(parts, list) or not parts or any(not isinstance(cmd, str) or not cmd.strip()
@@ -699,7 +710,9 @@ def host_check(state, data):
             warnings = sum(counts.values())
         crash = crash or (code & 0xffffffff) in (0xc0000005, 0xc0000409, 0xc0000374)
         finish = dict(exit_code=code, summary=summary, native_crash=crash, passed=passed, warnings=warnings,
-                      warning_categories=counts, finished_at=provider.utc_now())
+                      warning_categories=counts, self_reported=True, execution="self_reported",
+                      unsandboxed=bool(current.get("unsandboxed") or data.get("unsandboxed") is True),
+                      finished_at=provider.utc_now())
         pending_finish = current.get("unvalidated_finish")
         if pending_finish and code != pending_finish["exit_code"]:
             raise Failure("host_result_mismatch", key)
@@ -726,6 +739,78 @@ def host_check(state, data):
         log["runs"].setdefault(key, []).append(log.pop("current") | finish | suite)
     else:
         raise Failure("invalid_host_event")
+    return host_progress(state)
+
+
+def run_host_check(root, run, folder, state, data, timeout, tools):
+    """Execute one approved host_commands entry in a disposable copy via codex sandbox."""
+    if not isinstance(data, dict) or data.get("digest") != state["changes"]["digest"]:
+        raise Failure("review_changed")
+    key = data.get("id")
+    if not isinstance(key, str) or key not in requirements(state):
+        raise Failure("invalid_check_id")
+    log = state.setdefault("host_log", dict(digest=data["digest"], runs={}))
+    if log.get("current"):
+        raise Failure("host_check_active")
+    reason = data.get("retry_reason", "")
+    if not isinstance(reason, str) or (key in log["runs"] and not reason.strip()):
+        raise Failure("retry_reason_required")
+    started_at = provider.utc_now()
+    command = planned_commands(state).get(key)
+    if not command:
+        entry = dict(
+            id=key, command="", started_at=started_at, finished_at=provider.utc_now(),
+            retry_reason=reason, exit_code=-1, seconds=0.0,
+            summary="host_command_required: command missing from approved host_commands",
+            native_crash=False, passed=None, warnings=None, warning_categories={},
+            self_reported=False, execution="sandbox", sandbox_error="host_command_required",
+        )
+        log["runs"].setdefault(key, []).append(entry)
+        persist(root, run, state)
+        raise Failure("host_command_required", key)
+    stage = state["stages"][state["stage"]]
+    env_map = environments(stage)
+    prefix = key.split(".")[0]
+    env_paths = [env_map[prefix]] if prefix in env_map else list(env_map.values())
+    source_work = ws.child(folder, work_name(state))
+    attempt_num = len(log["runs"].get(key, [])) + 1
+    safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
+    output_file = ws.child(folder, f"host-check-{safe_key}-{attempt_num}.log")
+    with tempfile.TemporaryDirectory(prefix="host-check-") as directory:
+        tmp_work = Path(directory).resolve() / "work"
+        ws.copy(source_work, tmp_work)
+        try:
+            outcome = provider.run_sandbox_command(
+                tmp_work, command, tools=tools, environments=env_paths, timeout=timeout,
+                readonly=False, output_file=output_file)
+        except Failure as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            entry = dict(
+                id=key, command=command, started_at=started_at, finished_at=provider.utc_now(),
+                retry_reason=reason, exit_code=detail.get("exit_code", -1), seconds=None,
+                summary=f"{exc.code}: {detail.get('reason', detail)}",
+                native_crash=False, passed=None, warnings=None, warning_categories={},
+                self_reported=False, execution="sandbox", sandbox_error=exc.code,
+            )
+            log["runs"].setdefault(key, []).append(entry)
+            persist(root, run, state)
+            raise
+    code = outcome["exit_code"]
+    crash = (code & 0xffffffff) in (0xc0000005, 0xc0000409, 0xc0000374)
+    entry = dict(
+        id=key, command=command, started_at=started_at, finished_at=provider.utc_now(),
+        retry_reason=reason, exit_code=code, seconds=outcome["seconds"],
+        summary=outcome["summary"], native_crash=crash,
+        passed=outcome.get("passed"), warnings=outcome.get("warnings"),
+        warning_categories={}, self_reported=False, execution="sandbox",
+        sandbox=outcome["sandbox"], output_truncated=outcome.get("output_truncated", False),
+    )
+    if output_file.is_file():
+        entry["output_path"] = output_file.relative_to(root).as_posix()
+    for field in ("failed", "errors", "skipped", "deselected"):
+        if field in outcome:
+            entry[field] = outcome[field]
+    log["runs"].setdefault(key, []).append(entry)
     return host_progress(state)
 
 
@@ -773,7 +858,25 @@ def local_verification(state, data, changes):
                         or any(recorded.get(k) != value for k, value in suite.items())):
                     raise Failure("host_result_mismatch", key)
                 result.update(recorded)
+                if last.get("execution") == "sandbox" and last.get("exit_code") == 0:
+                    result["self_reported"] = False
+                    result["execution"] = "sandbox"
+                else:
+                    if not (check.get("unsandboxed") is True or last.get("unsandboxed") is True or data.get("unsandboxed") is True):
+                        raise Failure("host_check_consent_required", key)
+                    result["self_reported"] = True
+                    result["unsandboxed"] = True
+            else:
+                if not (check.get("unsandboxed") is True or data.get("unsandboxed") is True):
+                    raise Failure("host_check_consent_required", key)
+                result["self_reported"] = True
+                result["unsandboxed"] = True
             result["id"] = key
+        else:
+            if not (check.get("unsandboxed") is True or data.get("unsandboxed") is True):
+                raise Failure("host_check_consent_required", check["command"])
+            result["self_reported"] = True
+            result["unsandboxed"] = True
         results.append(result)
     missing = requirements(state)
     for result in results:
@@ -1264,7 +1367,7 @@ def verify_pause(root, folder, state):
                 raise Failure("review_changed")
 
 
-def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=False):
+def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=False, run_check=False):
     index = state["stage"]
     if index >= len(state["stages"]):
         raise Failure("already_complete")
@@ -1292,6 +1395,14 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
             raise Failure("invalid_host_event")
         if "local_verification" in state["report"]:
             raise Failure("already_verified")
+        if run_check:
+            if ws.matches_reviewed(folder, scope, state["changes"], work_name(state), project_root=root) is None:
+                raise Failure("review_changed")
+            progress = run_host_check(root, run, folder, state, data, timeout, tools)
+            if ws.matches_reviewed(folder, scope, state["changes"], work_name(state), project_root=root) is None:
+                raise Failure("review_changed")
+            persist(root, run, state)
+            return progress
         if ((data.get("event") == "start" or data.get("exit_code") == 0)
                 and ws.matches_reviewed(folder, scope, state["changes"], work_name(state), project_root=root) is None):
             raise Failure("review_changed")
@@ -1692,7 +1803,7 @@ def _import_bundle(root, state, route, content):
     return dict(result, plan_bundle=source)
 
 
-def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=()):
+def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=(), run_check=False):
     if action in ("bundle-preview", "bundle-import"):
         if name:
             raise Failure("invalid_bundle_request")
@@ -1816,7 +1927,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             elif state["status"] == "blocked" and not state["report"].get("issues"):
                 result["report"] = diagnose(state, state["report"], validate_report(state, state["report"]))
             return result
-        return execute(root, run, state, action, data, timeout, tools)
+        return execute(root, run, state, action, data, timeout, tools, run_check=run_check)
 
 
 def main():
@@ -1829,6 +1940,7 @@ def main():
                         help="run timeout in seconds (default: %(default)s)")
     parser.add_argument("--quiet-progress", action="store_true", help="write progress only to progress.json")
     parser.add_argument("--independent", action="store_true", help="review a blocked stage using a report on stdin")
+    parser.add_argument("--run", action="store_true", help="execute an approved host_commands check inside codex sandbox")
     parser.add_argument("--tool-dir", action="append", default=[], type=Path)
     args = parser.parse_args()
     secret = os.environ.get(KEY, "")
@@ -1841,6 +1953,8 @@ def main():
         data = None
         if args.independent and args.action != "review":
             raise Failure("review_required")
+        if args.run and args.action != "host-check":
+            raise Failure("invalid_flag", "--run")
         if args.independent or args.action in (
                 "bundle-preview", "bundle-import", "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
                 "verify", "record", "experiment"):
@@ -1857,7 +1971,7 @@ def main():
             raise Failure("invalid_tool_dir")
         if not args.quiet_progress:
             logging.basicConfig(format="%(message)s", level=logging.INFO)
-        result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools)
+        result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools, run_check=args.run)
         output = json.dumps(result, ensure_ascii=False)
         if secret and secret in output:
             raise Failure("secret_in_result")

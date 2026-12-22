@@ -175,7 +175,25 @@ def isolated_env(directory, *, with_key=True):
     return env
 
 
-def tool_settings(work, tools, fs, readonly):
+def _is_cargo_home(path):
+    if path.name.lower() == ".cargo":
+        return True
+    env_cargo = os.environ.get("CARGO_HOME", "").strip()
+    if env_cargo:
+        try:
+            if Path(env_cargo).resolve(strict=False) == path.resolve(strict=False):
+                return True
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if any((path / name).exists() for name in ("credentials", "credentials.toml", ".package-cache", ".global-cache")):
+        return True
+    if (path / "registry").is_dir() or (path / "git").is_dir():
+        return True
+    cargo_bin = path / "bin" / ("cargo.exe" if os.name == "nt" else "cargo")
+    return cargo_bin.is_file()
+
+
+def tool_settings(work, tools, fs, readonly, *, env_paths=()):
     """Expose the current Python and explicitly selected SDKs to command tools."""
     paths = []
     variables = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider"}
@@ -192,9 +210,46 @@ def tool_settings(work, tools, fs, readonly):
                              PLATFORMIO_SETTING_ENABLE_TELEMETRY="false",
                              PLATFORMIO_SETTING_CHECK_PLATFORMIO_INTERVAL="0")
             paths.append(path / "penv" / ("Scripts" if os.name == "nt" else "bin"))
+        elif _is_cargo_home(path):
+            # Never expose Cargo root, credentials, or config files: mount only bin, registry, and git read-only.
+            for sub in ("bin", "registry", "git"):
+                if (path / sub).is_dir():
+                    fs[str(path / sub)] = "read"
+            variables["CARGO_HOME"] = str(path)
+            variables["CARGO_TARGET_DIR"] = str(work / "target")
+            if (path / "bin").is_dir():
+                paths.append(path / "bin")
+        elif (path / "toolchains").is_dir() and (path / "settings.toml").is_file():
+            fs[str(path)] = "read"
+            variables["RUSTUP_HOME"] = str(path)
         else:
             fs[str(path)] = "read"
             paths.append(path)
+    for raw in env_paths:
+        exe = Path(raw)
+        try:
+            if not exe.is_absolute():
+                continue
+            resolved = exe.resolve(strict=False)
+            parent = resolved.parent
+            if not parent.is_dir() or parent == Path.home() or parent == Path(parent.anchor):
+                continue
+            root_dir = parent.parent if (parent.parent / "pyvenv.cfg").is_file() else parent
+            if root_dir == Path.home() or root_dir == Path(root_dir.anchor):
+                root_dir = parent
+            fs[str(root_dir)] = "read"
+            paths.append(parent)
+            if (parent.parent / "pyvenv.cfg").is_file():
+                try:
+                    for line in (parent.parent / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.lower().startswith("home") and "=" in line:
+                            base_home = Path(line.split("=", 1)[1].strip())
+                            if base_home.is_dir() and base_home != Path.home() and base_home != Path(base_home.anchor):
+                                fs[str(base_home)] = "read"
+                except OSError:
+                    pass
+        except (OSError, ValueError, RuntimeError):
+            continue
     if os.name == "nt":
         for path in {Path(sys.base_prefix), Path(sys.executable).parent}:
             if (path / "python.exe").is_file() and (path / "Lib").is_dir() and path != Path.home():
@@ -202,6 +257,66 @@ def tool_settings(work, tools, fs, readonly):
                 paths.append(path)
     variables["PATH"] = os.pathsep.join([*map(str, paths), os.environ.get("PATH", "")])
     return {"shell_environment_policy.set." + k: v for k, v in variables.items()}
+
+
+MAX_OUTPUT_TAIL_BYTES = 16384
+
+
+def copy_node_modules_safe(source, dest):
+    """Copy an explicitly specified node_modules directory without escaping links or cycles."""
+    import stat
+    src_root = Path(source).resolve(strict=True)
+    if not src_root.is_dir():
+        raise Failure("invalid_tool_dir", str(source))
+    dest = Path(dest)
+    if dest.exists() and any(dest.iterdir()):
+        raise Failure("unsafe_snapshot", "node_modules")
+    dest.mkdir(parents=True, exist_ok=True)
+
+    def _is_reparse(meta):
+        return stat.S_ISLNK(meta.st_mode) or bool(getattr(meta, "st_file_attributes", 0) & 1024)
+
+    def _walk_copy(current_src, current_dst, rel_prefix, active_dirs):
+        current_dst.mkdir(parents=True, exist_ok=True)
+        with os.scandir(current_src) as entries:
+            items = list(entries)
+        for entry in items:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            src_path = Path(entry.path)
+            dst_path = current_dst / name
+            meta = src_path.lstat()
+            if _is_reparse(meta):
+                try:
+                    resolved = src_path.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    raise Failure("unsafe_node_modules_link", rel) from None
+                if not resolved.is_relative_to(src_root):
+                    raise Failure("unsafe_node_modules_link", rel)
+                if resolved.is_dir():
+                    if resolved in active_dirs:
+                        raise Failure("node_modules_link_cycle", rel)
+                    active_dirs.add(resolved)
+                    try:
+                        _walk_copy(resolved, dst_path, rel, active_dirs)
+                    finally:
+                        active_dirs.discard(resolved)
+                elif resolved.is_file():
+                    shutil.copy2(resolved, dst_path)
+                continue
+            if stat.S_ISDIR(meta.st_mode):
+                resolved = src_path.resolve(strict=True)
+                if resolved in active_dirs:
+                    raise Failure("node_modules_link_cycle", rel)
+                active_dirs.add(resolved)
+                try:
+                    _walk_copy(src_path, dst_path, rel, active_dirs)
+                finally:
+                    active_dirs.discard(resolved)
+            elif stat.S_ISREG(meta.st_mode):
+                shutil.copy2(src_path, dst_path)
+
+    _walk_copy(src_root, dest, "", {src_root})
 
 
 def patch_tool(directory, binary):
@@ -216,17 +331,18 @@ def patch_tool(directory, binary):
 
 
 def codex_binary():
+    hint = "Install Codex CLI and ensure the codex executable is on PATH."
     binary = shutil.which("codex")
     if not binary or Path(binary).suffix.lower() in (".cmd", ".bat"):
-        raise Failure("codex_binary_required")
+        raise Failure("codex_binary_required", hint)
     # Windows executable search may include the current project before PATH.
     if os.name == "nt" and (Path(binary).suffix.lower() != ".exe" or not Path(binary).is_absolute()
                             or Path(binary).resolve().is_relative_to(Path.cwd().resolve())):
-        raise Failure("codex_binary_required")
+        raise Failure("codex_binary_required", hint)
     return binary
 
 
-def worker_config(work, readonly, tools, helper, binary):
+def worker_config(work, readonly, tools, helper, binary, *, env_paths=()):
     fs = {":minimal": "read", ":workspace_roots": "read" if readonly else "write"}
     if helper is not None:
         patch_tool(helper, binary)
@@ -238,12 +354,300 @@ def worker_config(work, readonly, tools, helper, binary):
     }
     if os.name == "nt":
         settings["windows.sandbox"] = "mxc"
-    settings.update(tool_settings(work, tools, fs, readonly))
+    settings.update(tool_settings(work, tools, fs, readonly, env_paths=env_paths))
     args = []
     for key, value in settings.items():
         args.extend(["-c", key + "=" + json.dumps(value, ensure_ascii=False)])
     table = ",".join(json.dumps(k, ensure_ascii=False) + "=" + json.dumps(v) for k, v in fs.items())
     return args + ["-c", "permissions.worker.filesystem={" + table + "}"]
+
+
+def _kill_process_tree(child):
+    if os.name == "nt":
+        try:
+            subprocess.run([os.path.join(os.environ["SYSTEMROOT"], "System32", "taskkill.exe"),
+                            "/F", "/T", "/PID", str(child.pid)], capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    child.kill()
+
+
+def _oem_encoding():
+    if os.name == "nt":
+        try:
+            import ctypes
+            cp = ctypes.windll.kernel32.GetOEMCP()
+            if cp:
+                return f"cp{cp}"
+        except (OSError, AttributeError):
+            pass
+        return "cp866"
+    return "utf-8"
+
+
+def _decode_line(raw_line, oem=None):
+    try:
+        return raw_line.decode("utf-8")
+    except UnicodeDecodeError:
+        fallback = oem or (_oem_encoding() if os.name == "nt" else None)
+        if fallback and fallback.lower() != "utf-8":
+            try:
+                return raw_line.decode(fallback, errors="replace")
+            except LookupError:
+                pass
+        return raw_line.decode("utf-8", errors="replace")
+
+
+def _decode_output_bytes(raw_bytes, oem=None):
+    normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\x00", b"")
+    encoding = oem or _oem_encoding()
+    return "\n".join(_decode_line(line, encoding) for line in normalized.split(b"\n"))
+
+
+class _CounterScanner:
+    """Stateful line-by-line parser for unittest, pytest, cargo test, and node --test summaries."""
+    def __init__(self):
+        self.unittest_total = None
+        self.counts = {}
+
+    def feed(self, text):
+        stripped = text.strip()
+        # Check cargo test before pytest because cargo lines also contain 'in Xs' and 'N passed'.
+        if m := re.search(
+                r"test result: (?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;", stripped):
+            self.counts.update(passed=int(m.group(1)), failed=int(m.group(2)), skipped=int(m.group(3)))
+        elif re.search(r"\bin\s+\d+(?:\.\d+)?s\b", stripped) and re.search(
+                r"\b\d+\s+(?:passed|failed|errors?|skipped|deselected|warnings?)\b", stripped):
+            for field, pattern in (
+                ("passed", r"(\d+)\s+passed\b"),
+                ("failed", r"(\d+)\s+failed\b"),
+                ("errors", r"(\d+)\s+errors?\b"),
+                ("skipped", r"(\d+)\s+skipped\b"),
+                ("deselected", r"(\d+)\s+deselected\b"),
+                ("warnings", r"(\d+)\s+warnings?\b"),
+            ):
+                if m := re.search(pattern, stripped):
+                    self.counts[field] = int(m.group(1))
+        elif m := re.fullmatch(r"Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s", stripped):
+            self.unittest_total = int(m.group(1))
+        elif self.unittest_total is not None:
+            if stripped == "OK" or stripped.startswith("OK ("):
+                skip = int(ms.group(1)) if (ms := re.search(r"skipped=(\d+)", stripped)) else 0
+                self.counts.update(passed=max(0, self.unittest_total - skip), failed=0, errors=0, skipped=skip)
+                self.unittest_total = None
+            elif stripped.startswith("FAILED ("):
+                fail = int(mf.group(1)) if (mf := re.search(r"failures=(\d+)", stripped)) else 0
+                err = int(me.group(1)) if (me := re.search(r"errors=(\d+)", stripped)) else 0
+                skip = int(ms.group(1)) if (ms := re.search(r"skipped=(\d+)", stripped)) else 0
+                self.counts.update(passed=max(0, self.unittest_total - fail - err - skip),
+                                   failed=fail, errors=err, skipped=skip)
+                self.unittest_total = None
+        elif m := re.search(r"(?:^|\s)pass\s+(\d+)$", stripped):
+            if "ℹ" in text or stripped.startswith("pass "):
+                self.counts["passed"] = int(m.group(1))
+        elif m := re.search(r"(?:^|\s)fail\s+(\d+)$", stripped):
+            if "ℹ" in text or stripped.startswith("fail "):
+                self.counts["failed"] = int(m.group(1))
+        elif m := re.search(r"(?:^|\s)skipped\s+(\d+)$", stripped):
+            if "ℹ" in text or stripped.startswith("skipped "):
+                self.counts["skipped"] = int(m.group(1))
+
+
+def _parse_test_counters(lines):
+    """Extract only reliably matched test/warning counters from output lines."""
+    scanner = _CounterScanner()
+    for line in lines:
+        scanner.feed(line)
+    return dict(scanner.counts)
+
+
+class _BoundedTail:
+    """Thread-safe bounded byte tail buffer with stateful line counter scanning."""
+    def __init__(self, limit=MAX_OUTPUT_TAIL_BYTES, oem=None):
+        self.limit = limit
+        self.oem = oem or _oem_encoding()
+        self.buf = bytearray()
+        self.truncated = False
+        self.lock = threading.Lock()
+        self.line_buf = bytearray()
+        self.scanner = _CounterScanner()
+
+    def _scan_line(self, raw_line):
+        self.scanner.feed(_decode_line(raw_line, self.oem))
+
+    def feed(self, chunk):
+        if not chunk:
+            return
+        with self.lock:
+            self.buf.extend(chunk)
+            if len(self.buf) > self.limit:
+                self.truncated = True
+                del self.buf[:-self.limit]
+            self.line_buf.extend(chunk)
+            while (pos := self.line_buf.find(b"\n")) >= 0:
+                line = bytes(self.line_buf[:pos])
+                del self.line_buf[:pos + 1]
+                self._scan_line(line)
+            if len(self.line_buf) > 4096:
+                del self.line_buf[:-4096]
+
+    def finalize(self):
+        with self.lock:
+            if self.line_buf:
+                self._scan_line(bytes(self.line_buf))
+                self.line_buf.clear()
+            return bytes(self.buf), self.truncated, dict(self.scanner.counts)
+
+
+_PS_VALIDATOR = (
+    "$__src = $env:ORCHESTRATOR_CHECK_CMD\n"
+    "$__tok = $null; $__err = $null\n"
+    "$__ast = [System.Management.Automation.Language.Parser]::ParseInput($__src, [ref]$__tok, [ref]$__err)\n"
+    "if ($__err.Count -gt 0) { [Console]::Error.WriteLine($__err[0].Message); exit 2 }\n"
+    "if ($__ast.ParamBlock -or $__ast.BeginBlock -or $__ast.ProcessBlock -or $__ast.DynamicParamBlock) { exit 2 }\n"
+    "$__stmts = @($__ast.EndBlock.Statements)\n"
+    "if ($__stmts.Count -eq 0) { exit 2 }\n"
+    "for ($__i = 0; $__i -lt ($__stmts.Count - 1); $__i++) {\n"
+    "  if ($__stmts[$__i] -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { exit 2 }\n"
+    "}\n"
+    "if ($__stmts[-1] -isnot [System.Management.Automation.Language.PipelineAst]) { exit 2 }\n"
+    "$__bad = $__ast.FindAll({\n"
+    "  param($n)\n"
+    "  ($n -is [System.Management.Automation.Language.IfStatementAst]) -or\n"
+    "  ($n -is [System.Management.Automation.Language.LoopStatementAst]) -or\n"
+    "  ($n -is [System.Management.Automation.Language.TryStatementAst]) -or\n"
+    "  ($n -is [System.Management.Automation.Language.SwitchStatementAst]) -or\n"
+    "  ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -or\n"
+    "  ($n -is [System.Management.Automation.Language.TrapStatementAst]) -or\n"
+    "  (($n -ne $__ast.EndBlock) -and ($n -is [System.Management.Automation.Language.StatementBlockAst]) -and ($n.Statements.Count -gt 1)) -or\n"
+    "  (($n -ne $__ast) -and ($n -is [System.Management.Automation.Language.ScriptBlockAst]) -and ($n.ParamBlock -or $n.BeginBlock -or $n.ProcessBlock -or ($n.EndBlock -and $n.EndBlock.Statements.Count -gt 1)))\n"
+    "}, $true)\n"
+    "if ($__bad.Count -gt 0) { exit 2 }\n"
+    "exit 0"
+)
+
+_PS_BOOTSTRAP = (
+    "$ErrorActionPreference = 'Continue'\n"
+    "$global:LASTEXITCODE = $null\n"
+    "$__src = $env:ORCHESTRATOR_CHECK_CMD\n"
+    "Remove-Item Env:ORCHESTRATOR_CHECK_CMD -ErrorAction SilentlyContinue\n"
+    "$__epilogue = @'\n"
+    "$__ok = $?\n"
+    "if ($null -ne $global:LASTEXITCODE) { exit $global:LASTEXITCODE }\n"
+    "if (-not $__ok) { exit 1 }\n"
+    "exit 0\n"
+    "'@\n"
+    ". ([scriptblock]::Create($__src + \"`n\" + $__epilogue))"
+)
+
+
+def _validate_powershell_command(command):
+    """Allow only zero or more assignments followed by a single PowerShell pipeline."""
+    if os.name != "nt":
+        return
+    env = {k: v for k, v in os.environ.items() if k.upper() != KEY}
+    env["ORCHESTRATOR_CHECK_CMD"] = command
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PS_VALIDATOR],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    if result.returncode != 0:
+        raise Failure("unsupported_compound_powershell", "Allow only assignments followed by one pipeline.")
+
+
+def sandbox_shell_command(command):
+    if os.name == "nt":
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PS_BOOTSTRAP]
+    return ["/bin/sh", "-c", "set -e\n(set -o pipefail 2>/dev/null) && set -o pipefail\n" + command]
+
+
+def run_sandbox_command(work, command, tools=(), environments=(), timeout=DEFAULT_TIMEOUT, readonly=False,
+                        output_file=None):
+    """Execute one approved host check inside codex sandbox with network off and no API key."""
+    binary = codex_binary()
+    _validate_powershell_command(command)
+    work = Path(work).resolve()
+    mount_tools = []
+    copied_bin = []
+    for item in tools:
+        path = Path(item).resolve(strict=True)
+        if path.name.lower() == "node_modules":
+            dest = work / "node_modules"
+            copy_node_modules_safe(path, dest)
+            if (dest / ".bin").is_dir():
+                copied_bin.append(str(dest / ".bin"))
+        else:
+            mount_tools.append(path)
+    with tempfile.TemporaryDirectory(prefix="host-check-home-") as home_dir:
+        home = Path(home_dir).resolve()
+        config = worker_config(work, readonly, tuple(mount_tools), None, binary, env_paths=environments)
+        if os.name == "nt":
+            config.extend(["-c", "shell_environment_policy.set.ORCHESTRATOR_CHECK_CMD=" + json.dumps(command, ensure_ascii=False)])
+        if copied_bin:
+            for i, arg in enumerate(config):
+                if arg.startswith("shell_environment_policy.set.PATH="):
+                    current_path = json.loads(arg.split("=", 1)[1])
+                    config[i] = "shell_environment_policy.set.PATH=" + json.dumps(
+                        os.pathsep.join([*copied_bin, current_path]), ensure_ascii=False)
+                    break
+        args = [binary, "--no-daemon", "sandbox", "-P", "worker", "-C", str(work),
+                *config, "--", *sandbox_shell_command(command)]
+        env = isolated_env(home, with_key=False)
+        tail = _BoundedTail()
+        def drain(stream):
+            with stream:
+                while chunk := stream.read(4096):
+                    tail.feed(chunk)
+        started = time.monotonic()
+        try:
+            child = subprocess.Popen(args, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     start_new_session=os.name != "nt")
+        except OSError:
+            raise Failure("sandbox_unavailable", dict(reason="sandbox_launch_failed")) from None
+        readers = [threading.Thread(target=drain, args=(stream,), daemon=True)
+                   for stream in (child.stdout, child.stderr)]
+        for thread in readers:
+            thread.start()
+        try:
+            returncode = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(child)
+            child.wait()
+            for thread in readers:
+                thread.join(5)
+            raise Failure("host_check_timeout", dict(timeout_s=timeout)) from None
+        for thread in readers:
+            thread.join(5)
+        elapsed = round(time.monotonic() - started, 4)
+    raw_bytes, truncated, counters = tail.finalize()
+    raw = _decode_output_bytes(raw_bytes, oem=tail.oem)
+    secret = os.environ.get(KEY, "")
+    if secret:
+        raw = raw.replace(secret, "[redacted]")
+    if output_file is not None:
+        out_path = Path(output_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(raw.encode("utf-8")[-MAX_OUTPUT_TAIL_BYTES:])
+    reason = mxc_reason(raw) if returncode != 0 else None
+    if reason:
+        raise Failure("sandbox_unavailable", dict(reason=reason, exit_code=returncode))
+    sandbox_name = "mxc" if os.name == "nt" else "codex"
+    summary = f"exit_code={returncode} ({sandbox_name}, {elapsed}s)"
+    if returncode != 0:
+        nonempty = [line.strip() for line in raw.splitlines() if line.strip()
+                    and not line.startswith("WARNING: proceeding, even though we could not create PATH aliases:")]
+        if nonempty:
+            snippet = " | ".join(nonempty[-5:])[-400:]
+            summary = f"{summary}: {snippet}"
+    result = dict(exit_code=returncode, seconds=elapsed, summary=summary, sandbox=sandbox_name,
+                  output_truncated=truncated)
+    result.update(counters)
+    return result
 
 
 def probe_mxc(readonly=False, tools=(), timeout=PROBE_TIMEOUT):
@@ -374,18 +778,7 @@ def process(args, prompt, work, env, timeout, stats=None, *, budget_guard=None):
         child.stdout = None
         reader.start()
         def kill_tree():
-            if os.name == "nt":
-                try:
-                    subprocess.run([os.path.join(os.environ["SYSTEMROOT"], "System32", "taskkill.exe"),
-                                    "/F", "/T", "/PID", str(child.pid)], capture_output=True, timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            else:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            child.kill()
+            _kill_process_tree(child)
 
         # An Exec session has no reliable interactive control channel. On a
         # pause allow already-running local steps to flush the checkpoint, then
@@ -1187,10 +1580,7 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
 
 @contextmanager
 def route(info, env, stats, deadline, budget_guard=None):
-    # Codex CLI cannot add provider routing to the JSON body itself.
-    if "endpoint" not in info and budget_guard is None:
-        yield None, None
-        return
+    # Always route through the loopback relay so the CLI receives only an ephemeral token.
     with LoopbackHTTPServer(RoutedResponses) as server:
         token = secrets.token_urlsafe(32)
         env[KEY] = token
@@ -1269,15 +1659,13 @@ def run(work, prompt, model, effort, stats, unchanged, timeout=DEFAULT_TIMEOUT, 
             stats.pop("relay_error", None)
             with tempfile.TemporaryDirectory(prefix="worker-config-") as directory, \
                     tempfile.TemporaryDirectory(prefix="worker-tools-") as helper:
-                env = isolated_env(directory, with_key=guard is None)
+                env = isolated_env(directory, with_key=False)
                 before = stats.get("routed_ok", 0)
                 with route(info, env, stats, end, guard) as (base_url, relay):
                     args = arguments(work, info, effort, readonly, tools, base_url,
                                      Path(helper).resolve() if os.name == "nt" and not readonly else None)
                     stats["launches"] += 1
                     stats["phase"] = "cli"
-                    if not relay:
-                        stats["provider_request_started"] = None  # Direct transport is opaque.
                     result = process(args, prompt, work, env, max(0, end - time.monotonic()), stats,
                                      **({"budget_guard": guard} if guard else {}))
             if guard:
