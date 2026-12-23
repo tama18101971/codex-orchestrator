@@ -2,7 +2,7 @@
 
 [Русская версия](ru/publishing.md)
 
-Current version: `0.12.0`. Set `VERSION` (installers) and `SKILL_VERSION` in `.agents/skills/orchestrator/scripts/orchestrator.py` (run logs) to the same value. Update the version in both READMEs and both publishing guides, and add matching English and Russian changelog entries. Regenerate **both** standalone installation prompts with `python -B tests/build_install_prompt.py` after the final package edits. The tests require Python 3.11+ and PyYAML. The installers do not require Python.
+Current version: `0.13.0`. Set `VERSION` (installers) and `SKILL_VERSION` in `.agents/skills/orchestrator/scripts/orchestrator.py` (run logs) to the same value. Update the version in both READMEs and both publishing guides, and add matching English and Russian changelog entries. Regenerate **both** standalone installation prompts with `python -B tests/build_install_prompt.py` after the final package edits. The tests require Python 3.11+ and PyYAML. The installers do not require Python.
 
 ## Local pre-release checks
 

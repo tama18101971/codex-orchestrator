@@ -3,6 +3,7 @@ import argparse
 from io import BytesIO
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import subprocess
@@ -25,6 +26,8 @@ PLANBUNDLE = SKILL / "scripts/planbundle.py"
 PAYLOAD.append(PLANBUNDLE)
 PLANNER = Path(".agents/skills/project-planner")
 PAYLOAD += [PLANNER / name for name in ("SKILL.md", "agents/openai.yaml", "scripts/planner.py")]
+REFERENCES = [SKILL / "references" / name for name in ("openrouter.md", "host-checks.md", "recovery.md", "planbundle.md")]
+PAYLOAD += REFERENCES
 STATE = Path(".codex-orchestrator")
 MANIFEST = STATE / "manifest"
 BEGIN = b"<!-- codex-orchestrator:begin -->"
@@ -162,8 +165,12 @@ class InstallTests(unittest.TestCase):
         self.command("uninstall", package=version_next)
         self.assertEqual(instructions.read_bytes(), b"# User file")
 
+    def remove_fixture_references(self):
+        for relative in REFERENCES:
+            (self.project / relative).unlink()
+
     def remove_fixture_planner(self):
-        for relative in PAYLOAD[10:]:
+        for relative in PAYLOAD[10:13]:
             (self.project / relative).unlink()
         for directory in ("scripts", "agents", "."):
             (self.project / PLANNER / directory).rmdir()
@@ -174,6 +181,7 @@ class InstallTests(unittest.TestCase):
         lines = manifest.read_bytes().splitlines()[:7]
         lines[:2] = [b"codex-orchestrator/1", b"version 0.1.0"]
         manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_references()
         self.remove_fixture_planner()
         for path in PAYLOAD[3:10]:
             (self.project / path).unlink()
@@ -188,7 +196,7 @@ class InstallTests(unittest.TestCase):
         (self.project / BALANCE).rmdir()
         self.command()
         self.assert_installed()
-        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/5\n"))
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/6\n"))
         self.command("uninstall")
         self.assertEqual(journal.read_bytes(), b"existing history")
 
@@ -199,6 +207,7 @@ class InstallTests(unittest.TestCase):
         lines = manifest.read_bytes().splitlines()[:10]
         lines[:2] = [b"codex-orchestrator/2", b"version 0.11.1"]
         manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_references()
         self.remove_fixture_planner()
         for path in PAYLOAD[6:10]:
             (self.project / path).unlink()
@@ -213,6 +222,7 @@ class InstallTests(unittest.TestCase):
         lines = manifest.read_bytes().splitlines()[:13]  # 4 metadata + 9 positional hashes.
         lines[0] = b"codex-orchestrator/3"
         manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_references()
         self.remove_fixture_planner()
         adapter = self.project / PLANBUNDLE
         adapter.write_bytes(b"# Unmanaged adapter, not owned by v3.")
@@ -227,8 +237,8 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(snapshot(self.project), before)
         self.command(shell=other)
         self.assert_installed()
-        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/5\n"))
-        self.assertEqual(len(manifest.read_bytes().splitlines()), 17)
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/6\n"))
+        self.assertEqual(len(manifest.read_bytes().splitlines()), 21)
         self.command("uninstall")
         self.assertFalse(adapter.exists())
         self.assertEqual(instructions.read_bytes(), original)
@@ -239,6 +249,7 @@ class InstallTests(unittest.TestCase):
         lines = manifest.read_bytes().splitlines()[:14]
         lines[0] = b"codex-orchestrator/4"
         manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_references()
         self.remove_fixture_planner()
 
     def test_v4_planner_upgrade_and_independent_removal(self):
@@ -265,6 +276,56 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(draft.read_bytes(), b"local draft")
         self.assertEqual(agents.read_bytes(), b"# User rules\r\n")
         self.assertFalse((self.project / PLANNER).exists())
+
+    def legacy_v5(self):
+        self.command()
+        manifest = self.project / MANIFEST
+        lines = manifest.read_bytes().splitlines()[:17]  # 4 metadata + 13 positional hashes.
+        lines[:2] = [b"codex-orchestrator/5", b"version 0.12.0"]
+        manifest.write_bytes(b"\n".join(lines) + b"\n")
+        self.remove_fixture_references()
+
+    def test_v5_references_upgrade_and_user_file_preservation(self):
+        agents = self.write("AGENTS.md", b"# Project notes\r\n")
+        other = OTHER_SHELL or SHELL
+        self.legacy_v5()
+        unmanaged_ref = self.write(REFERENCES[0], b"# User custom openrouter notes\n")
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other, fails=True)
+        self.command(shell=other, fails=True)
+        self.assertEqual(snapshot(self.project), before)
+        self.command("uninstall", shell=other)
+        self.assertEqual(unmanaged_ref.read_bytes(), b"# User custom openrouter notes\n")
+        unmanaged_ref.unlink()
+        (self.project / SKILL / "references").rmdir()
+        (self.project / SKILL).rmdir()
+
+        self.legacy_v5()
+        custom = self.write(SKILL / "references/mine.md", b"keep my reference\n")
+        before = snapshot(self.project)
+        self.command(dry=True, shell=other)
+        self.assertEqual(snapshot(self.project), before)
+        self.command(shell=other)
+        self.assert_installed()
+        manifest = self.project / MANIFEST
+        self.assertTrue(manifest.read_bytes().startswith(b"codex-orchestrator/6\n"))
+        self.assertEqual(len(manifest.read_bytes().splitlines()), 21)
+        self.assertEqual(custom.read_bytes(), b"keep my reference\n")
+
+        # Editing a managed reference blocks update and uninstall without losing user changes.
+        edited = self.write(REFERENCES[1], b"User modified host-checks.\n")
+        before_edit = snapshot(self.project)
+        self.assertIn("was edited", self.command("uninstall", shell=other, fails=True))
+        self.command(fails=True)
+        self.assertEqual(snapshot(self.project), before_edit)
+        edited.write_bytes((PACKAGE / REFERENCES[1]).read_bytes())
+
+        self.command("uninstall", shell=other)
+        self.assertEqual(custom.read_bytes(), b"keep my reference\n")
+        self.assertEqual(agents.read_bytes(), b"# Project notes\r\n")
+        for relative in PAYLOAD:
+            self.assertFalse((self.project / relative).exists(), relative)
+        self.assertFalse((self.project / MANIFEST).exists())
 
     def test_v2_upgrade_and_unrelated_skill_ownership(self):
         self.legacy_v2()
@@ -395,6 +456,13 @@ class InstallTests(unittest.TestCase):
         self.assertIs(config["policy"]["allow_implicit_invocation"], False)
         self.assertTrue(config["interface"]["display_name"])
         self.assertTrue((self.project / PAYLOAD[2]).is_file())
+        for ref in REFERENCES:
+            path = self.project / ref
+            self.assertTrue(path.is_file(), ref)
+            self.assertTrue(path.read_text(encoding="utf-8").strip(), ref)
+        for doc in (self.project / PAYLOAD[0], *(self.project / r for r in REFERENCES)):
+            for target in re.findall(r"\[[^\]]+\]\(([^)#]+\.md)\)", doc.read_text(encoding="utf-8")):
+                self.assertTrue((doc.parent / target).is_file(), (doc, target))
         balance = (self.project / BALANCE / "SKILL.md").read_text(encoding="utf-8")
         self.assertEqual(yaml.safe_load(balance.split("---\n", 2)[1])["name"], "openrouter-key-balance")
         ui = yaml.safe_load((self.project / BALANCE / "agents/openai.yaml").read_text(encoding="utf-8"))
@@ -410,6 +478,9 @@ class InstallTests(unittest.TestCase):
         workflow = yaml.safe_load((PACKAGE / ".github/workflows/test.yml").read_text())
         self.assertEqual(set(workflow["on"]), {"push", "pull_request"})
         self.assertIn("lifecycle", workflow["jobs"])
+        matrix = workflow["jobs"]["lifecycle"]["strategy"]["matrix"]
+        self.assertEqual(matrix["python-version"], ["3.11", "3.12", "3.13"])
+        self.assertEqual(set(matrix["os"]), {"ubuntu-latest", "macos-latest", "windows-latest"})
 
 
 if __name__ == "__main__":

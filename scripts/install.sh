@@ -30,6 +30,7 @@ files+=("$skill/scripts/orchestrator.py" "$skill/scripts/provider.py" "$skill/sc
 files+=("$balance/SKILL.md" "$balance/agents/openai.yaml" "$balance/scripts/check_balance.py")
 files+=("$skill/scripts/planbundle.py")
 files+=("$planner/SKILL.md" "$planner/agents/openai.yaml" "$planner/scripts/planner.py")
+files+=("$skill/references/openrouter.md" "$skill/references/host-checks.md" "$skill/references/recovery.md" "$skill/references/planbundle.md")
 begin='<!-- codex-orchestrator:begin -->'
 end='<!-- codex-orchestrator:end -->'
 bom=$'\xef\xbb\xbf'
@@ -149,9 +150,10 @@ if [[ -f $root/$manifest ]]; then
         codex-orchestrator/3$'\n'*) count=9 ;;
         codex-orchestrator/4$'\n'*) count=10 ;;
         codex-orchestrator/5$'\n'*) count=13 ;;
+        codex-orchestrator/6$'\n'*) count=17 ;;
         *) die 'invalid installation manifest' ;;
     esac
-    pattern=$'^codex-orchestrator/[12345]\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n'
+    pattern=$'^codex-orchestrator/[123456]\nversion ([0-9]+\\.[0-9]+\\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n'
     for ((i=0; i<count; i++)); do pattern+=$'([0-9a-f]{64})\n'; done
     pattern+='$'
     [[ $value =~ $pattern ]] || die 'invalid installation manifest'
@@ -208,7 +210,7 @@ if [[ $mode == install ]]; then
         new_agents=$prefix$new_block$before
         printf 'Install %s in %s\n' "$version" "$root"
     fi
-    new_manifest=$(printf 'codex-orchestrator/5\nversion %s\nagents %s\nblock %s\n' \
+    new_manifest=$(printf 'codex-orchestrator/6\nversion %s\nagents %s\nblock %s\n' \
         "$version" "$agents_origin" "$(printf '%s' "$new_block" | digest)"
         for file in "${files[@]}"; do digest < "$package/$file"; done)
     new_manifest+=$'\n'

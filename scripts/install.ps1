@@ -29,6 +29,7 @@ $files += @("$skill/scripts/orchestrator.py", "$skill/scripts/provider.py", "$sk
 $files += @("$balance/SKILL.md", "$balance/agents/openai.yaml", "$balance/scripts/check_balance.py")
 $files += "$skill/scripts/planbundle.py"
 $files += @("$planner/SKILL.md", "$planner/agents/openai.yaml", "$planner/scripts/planner.py")
+$files += @("$skill/references/openrouter.md", "$skill/references/host-checks.md", "$skill/references/recovery.md", "$skill/references/planbundle.md")
 $begin = '<!-- codex-orchestrator:begin -->'
 $end = '<!-- codex-orchestrator:end -->'
 # Latin-1 maps each byte to a character, allowing byte-preserving splices.
@@ -113,9 +114,10 @@ try {
             'codex-orchestrator/3' { 9 }
             'codex-orchestrator/4' { 10 }
             'codex-orchestrator/5' { 13 }
+            'codex-orchestrator/6' { 17 }
             default { throw 'Invalid installation manifest.' }
         }
-        $record = [regex]::Match($raw, '\Acodex-orchestrator/[12345]\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n' +
+        $record = [regex]::Match($raw, '\Acodex-orchestrator/[123456]\nversion ([0-9]+\.[0-9]+\.[0-9]+)\nagents (created|existing)\nblock ([0-9a-f]{64})\n' +
             ('([0-9a-f]{64})\n' * $count) + '\z')
         if (-not $record.Success) { throw 'Invalid installation manifest.' }
         $installedVersion = $record.Groups[1].Value
@@ -198,7 +200,7 @@ try {
         $lf = [string][char]10
         $newBlock = $begin + $lf + $blockBody + $lf + $end + $lf
         $blockHash = Get-Digest ($bytes.GetBytes($newBlock))
-        $manifestLines = @('codex-orchestrator/5', "version $version", "agents $origin", "block $blockHash")
+        $manifestLines = @('codex-orchestrator/6', "version $version", "agents $origin", "block $blockHash")
         if ($owned) {
             $newAgents = $prefix + $body + $newBlock + $after
             Write-Output "Update $installedVersion to $version in $root"

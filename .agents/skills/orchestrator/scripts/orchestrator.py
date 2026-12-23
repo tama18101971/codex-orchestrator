@@ -26,7 +26,7 @@ import provider
 from provider import Failure, KEY
 import workspace as ws
 
-SKILL_VERSION = "0.12.0"
+SKILL_VERSION = "0.13.0"
 RESUME_OPTIONS = {"iterations", "endpoint"}
 METRICS = ("input_tokens", "output_tokens", "reasoning_output_tokens", "cached_input_tokens",
            "cost", "calls", "launches", "retries", "corrections", "seconds", "exit_code",
@@ -1368,7 +1368,7 @@ def acknowledge_outside(root, run, state, data):
         raise Failure("invalid_acknowledgement")
     paths, reason = data["paths"], data["reason"]
     if (not isinstance(reason, str) or not reason.strip()
-            or not isinstance(paths, list) or not paths
+            or not isinstance(paths, list)
             or any(not isinstance(name, str) or not name for name in paths)
             or len({os.path.normcase(name) for name in paths}) != len(paths)):
         raise Failure("invalid_acknowledgement")
@@ -1382,6 +1382,9 @@ def acknowledge_outside(root, run, state, data):
         raise Failure("outside_scope_mismatch", dict(actual=actual, requested=requested))
     updated = copy.deepcopy(state)
     ack = dict(updated.get("acknowledged_outside", {}))
+    before_files = baseline["files"]
+    for name in [k for k in ack if project_idx.get(k) == before_files.get(k)]:
+        ack.pop(name, None)
     for name in requested:
         ack[name] = project_idx.get(name)
     updated["acknowledged_outside"] = ack
@@ -2102,7 +2105,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
             if native_outside:
                 issues.append("outside_scope")
                 report["outside_scope"] = native_outside
-                report["hint"] = (f"If these edits are intentional, confirm them with "
+                report["hint"] = (f"If these edits are intentional (or after reverting them, using paths: []), confirm with "
                                   f"'acknowledge-outside {state['id']}' listing exact paths and reason.")
                 row["outside_scope"] = native_outside
     state["status"] = "blocked" if issues else "review"

@@ -878,9 +878,9 @@ TEST_CHECK = re.compile(
     r"(?:(?:python[3.0-9]*|py)(?:\s+-[beiopsux]+)*\s+"
     r"(?:-m\s+(?P<module>unittest|pytest)|(?P<script>[\w./\\-]*test[\w.-]*\.py))|"
     r"pytest|ctest|go\s+test|(?:npm|pnpm|yarn)\s+run\s+test|"
-    r"(?:npm|cargo|dotnet|pio|platformio)\s+test|(?P<ps_script>test[\w.-]*\.ps1))(?=\s|$)")
+    r"(?:npm|cargo|dotnet|pio|platformio)\s+test|mvnw?(?=\s|$)|(?P<ps_script>test[\w.-]*\.ps1))(?=\s|$)")
 PYTEST_INFO = re.compile(r"(?:^|\s)(?:--collect-only|--co|--version|--help|-h|-V)(?=\s|$)")
-_COMMON_INFO_FLAGS = {"--version", "--help", "-h", "-V", "--dry-run"}
+_COMMON_INFO_FLAGS = {"--version", "--help", "-h", "--dry-run"}
 _NON_BUILD_TARGETS = {
     "clean", "distclean", "mrproper", "realclean", "clobber", "mostlyclean",
     "uninstall", "help", "usage", "version", "info", "list", "tags", "ctags", "etags", "cscope",
@@ -889,6 +889,12 @@ _MAKE_VALUE_OPTS = {
     "-C", "-f", "-I", "-o", "-W", "-l", "--directory", "--file", "--makefile",
     "--include-dir", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new",
 }
+_MVN_VALUE_OPTS = {
+    "-f", "--file", "-s", "--settings", "-gs", "--global-settings",
+    "-t", "--toolchains", "-gt", "--global-toolchains", "-l", "--log-file",
+    "-pl", "--projects", "-rf", "--resume-from", "-D", "--define", "-P", "--activate-profiles", "-T", "--threads",
+}
+_MVN_SKIP_DEFINES = {"-DskipTests", "-DskipTests=true", "-Dmaven.test.skip", "-Dmaven.test.skip=true"}
 _NINJA_VALUE_OPTS = {"-C", "-f", "-j", "-k", "-l", "-d", "-w"}
 _SOURCE_OR_OBJ_EXT = (".c", ".cc", ".cpp", ".cxx", ".s", ".o", ".obj")
 LITERAL_PATH = re.compile(r"""(?:'[^']*'|"[^"$`]*")""")
@@ -956,8 +962,31 @@ def _is_non_build_invocation(kind, tool, args):
         if "-v" in tokens and not has_input:
             return True
     if tool == "cargo":
-        if "--list" in tokens or (kind == "test" and "--no-run" in tokens):
+        pre_sep = tokens[:tokens.index("--")] if "--" in tokens else tokens
+        if "-V" in pre_sep or "--list" in pre_sep or (kind == "test" and "--no-run" in pre_sep):
             return True
+    if tool in ("mvn", "mvnw"):
+        if any(tok in ("-v", "-emp", "--encrypt-master-password", "-ep", "--encrypt-password")
+               or tok in _MVN_SKIP_DEFINES for tok in tokens):
+            return True
+        skip_next = False
+        goals = []
+        for idx, tok in enumerate(tokens):
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in ("-D", "--define") and idx + 1 < len(tokens):
+                if tokens[idx + 1] in ("skipTests", "skipTests=true", "maven.test.skip", "maven.test.skip=true"):
+                    return True
+                skip_next = True
+                continue
+            if tok in _MVN_VALUE_OPTS:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            goals.append(tok)
+        return not any(g in ("test", "verify", "surefire:test", "failsafe:integration-test") for g in goals)
     if tool == "go":
         if "-n" in tokens or (kind == "test" and ("-list" in tokens or "-c" in tokens)):
             return True

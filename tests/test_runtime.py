@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -9,9 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/orchestrator/scripts"))
 import orchestrator as o
+import planbundle
 import provider as p
 import workspace as ws
 
@@ -3953,6 +3955,121 @@ class Stage4Defects(unittest.TestCase):
         self.assertEqual(skipped["status"], "review")
         self.assertNotIn("self_reported", skipped["report"])
         self.assertNotIn("verification", skipped["report"])
+
+
+class Stage5Defects(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "project"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        self.file = self.root / "src/main.c"
+        self.file.write_bytes(b"base\n")
+        self.readme = self.root / "README.md"
+        self.readme.write_bytes(b"readme-base\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET}))
+
+    def test_defect_0_ctest_and_mvn_dash_v_confirm_tests(self):
+        confirmed = [
+            ("ctest -V", [("test", "ctest")]),
+            ("ctest -VV --output-on-failure", [("test", "ctest")]),
+            ("mvn -V test", [("test", "mvn")]),
+            ("mvn test", [("test", "mvn")]),
+            ("mvn -B -V clean test", [("test", "mvn")]),
+            ("cargo test -v", [("test", "cargo")]),
+        ]
+        for command, expected in confirmed:
+            with self.subTest(confirmed=command):
+                self.assertEqual(p.verification_commands(command), (expected, None))
+                row = {}
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertTrue(row["test_evidence"], (command, row))
+
+        ignored = [
+            "pytest -V",
+            "python -m pytest -V",
+            "cargo test -V",
+            "cargo check -V",
+            "cargo build -V",
+            "ctest -N",
+            "ctest --version",
+            "mvn -V",
+            "mvn -v test",
+            "mvn --version test",
+            "mvn -h test",
+            "mvn clean",
+            "mvn test -DskipTests",
+            "mvn test -Dmaven.test.skip=true",
+        ]
+        for command in ignored:
+            with self.subTest(ignored=command):
+                self.assertEqual(p.verification_commands(command), ([], None))
+                row = {}
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertFalse(row["build_evidence"], (command, row))
+                self.assertFalse(row["test_evidence"], (command, row))
+
+    def test_defect_0_acknowledge_outside_accepts_empty_after_user_revert_at_limit(self):
+        # iterations=0 simulates an already-exhausted fix budget.
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol iterations=0 -- work", resolved_model="native-id",
+            stages=[dict(tasks=["s1"], scope=["src/"]), dict(tasks=["s2"], scope=["src/"])]))
+        ident = setup["id"]
+        plan_path = self.root / setup["plan"]
+        o.handle(self.root, "run", ident)
+        self.file.write_bytes(b"in-scope\n")
+        self.readme.write_bytes(b"accidental-outside\n")
+        blocked = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["report"]["outside_scope"], ["README.md"])
+
+        # Fix is blocked by exhausted correction limit.
+        with self.assertRaisesRegex(p.Failure, "correction_limit"):
+            o.handle(self.root, "fix", ident, {"feedback": "revert README.md"})
+
+        # While README.md is still modified, paths=[] must be rejected.
+        with self.assertRaisesRegex(p.Failure, "outside_scope_mismatch"):
+            o.handle(self.root, "acknowledge-outside", ident, {"paths": [], "reason": "not yet reverted"})
+
+        # User reverts README.md back to baseline; now no unacknowledged outside edits remain.
+        self.readme.write_bytes(b"readme-base\n")
+        with self.assertRaisesRegex(p.Failure, "outside_scope_mismatch"):
+            o.handle(self.root, "acknowledge-outside", ident, {"paths": ["README.md"], "reason": "stale list"})
+
+        cleared = o.handle(self.root, "acknowledge-outside", ident,
+                           {"paths": [], "reason": "User reverted README.md"})
+        self.assertEqual(cleared["status"], "review")
+        self.assertEqual(cleared["acknowledged_paths"], [])
+        self.assertEqual(cleared["remaining_issues"], [])
+        self.assertIn("Status — review", plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(o.handle(self.root, "status", ident)["corrections"], 0)
+        self.assertEqual(o.handle(self.root, "accept", ident)["status"], "ready")
+
+    def test_defect_l_reserved_names_use_os_path_or_fallback_without_deprecation(self):
+        bundle_fixture = json.loads((Path(__file__).resolve().parents[1] / "tests/fixtures/planbundle-v1.json").read_bytes())
+        (self.root / "src/count.py").write_bytes(b"x = 1\n")
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/test_count.py").write_bytes(b"def test_ok(): pass\n")
+
+        for simulate_missing in (False, True):
+            with self.subTest(simulate_missing=simulate_missing), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                cm = patch.object(os.path, "isreserved", None, create=True) if simulate_missing else nullcontext()
+                with cm:
+                    for bad in ("con", "NUL.txt", "lpt1.md", "src/COM9", "conin$"):
+                        with self.assertRaisesRegex(p.Failure, "unsafe_path"):
+                            ws.child(self.root, bad)
+                    self.assertEqual(ws.child(self.root, "src/con1.c"), self.root / "src/con1.c")
+                    with self.assertRaisesRegex(p.Failure, "invalid_bundle"):
+                        planbundle.identifier("nul")
+                    bad_bundle = json.loads(json.dumps(bundle_fixture))
+                    bad_bundle["stages"][0]["scope"] = ["src/CON.py"]
+                    with self.assertRaisesRegex(p.Failure, "invalid_bundle_path"):
+                        planbundle.validate(self.root, bad_bundle)
+                    planbundle.validate(self.root, bundle_fixture)
+                reserved_warnings = [w for w in caught if "is_reserved" in str(w.message)]
+                self.assertEqual(reserved_warnings, [], reserved_warnings)
 
 
 class CatalogNetwork(unittest.TestCase):

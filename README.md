@@ -1,4 +1,4 @@
-# Codex Orchestrator 0.12.0
+# Codex Orchestrator 0.13.0
 
 [Русская версия](docs/ru/README.md)
 

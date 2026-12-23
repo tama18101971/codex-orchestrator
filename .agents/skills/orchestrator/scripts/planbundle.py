@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 
 from provider import Failure, KEY
@@ -20,7 +20,7 @@ def reject(code="invalid_bundle", detail=""):
 
 def identifier(value, code="invalid_bundle"):
     if (not isinstance(value, str) or not _ID.fullmatch(value)
-            or PureWindowsPath(value).is_reserved()):
+            or ws.is_reserved(value)):
         reject(code, "identifier")
     return value
 
@@ -115,7 +115,7 @@ def _within_project(root, value, *, subtree_allowed=True):
     if ((subtree and not subtree_allowed) or not path or not ws.eligible(path)
             or any(c in '<>:"\\|?*' or ord(c) < 32 for c in path)
             or any(not p or p in (".", "..") or p.endswith((" ", "."))
-                   or PureWindowsPath(p).is_reserved() for p in path.split("/"))):
+                   or ws.is_reserved(p) for p in path.split("/"))):
         reject("invalid_bundle_path")
     candidate = ws.child(root, path)
     for parent in candidate.parents:

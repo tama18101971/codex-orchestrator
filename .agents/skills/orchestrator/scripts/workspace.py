@@ -24,13 +24,28 @@ SKIP = CACHES | ARTIFACT_DIRS | NAME_ONLY_DIRS | {STATE, STATE + ".lock", ".ssh"
         "build", "dist", "agents.md", "agents.override.md", ".npmrc", ".netrc", ".pypirc", ".gnupg"}
 PRIVATE = (".env*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*", "id_ed25519*",
            "credentials*", "secrets*", "*.jks", ".git*config", "auth.json")
+_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"{prefix}{suffix}" for prefix in ("COM", "LPT") for suffix in (*"123456789", "¹", "²", "³")),
+})
+
+
+def is_reserved(part):
+    isreserved = getattr(os.path, "isreserved", None)
+    if callable(isreserved):
+        return isreserved(part)
+    if part in (".", ".."):
+        return False
+    if part.endswith((".", " ")) or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in part):
+        return True
+    return part.partition(".")[0].rstrip(" ").upper() in _RESERVED_NAMES
 
 
 def child(root, name):
     path = root
     for part in name.split("/"):
         if (part in ("", ".", "..") or "\\" in part or ":" in part
-                or part.rstrip(" .") != part or Path(part).is_reserved()):
+                or part.rstrip(" .") != part or is_reserved(part)):
             raise Failure("unsafe_path")
         path /= part
         try:
