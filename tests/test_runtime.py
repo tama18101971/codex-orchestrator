@@ -3670,6 +3670,291 @@ class Stage3Defects(unittest.TestCase):
         owner_file.unlink()
 
 
+class Stage4Defects(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "project"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        self.file = self.root / "src/main.c"
+        self.file.write_bytes(b"base\n")
+        self.readme = self.root / "README.md"
+        self.readme.write_bytes(b"readme-base\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET}))
+
+    def _init_git(self, ignore=b"*.o\n"):
+        (self.root / ".gitignore").write_bytes(ignore)
+        env = ws.git_env()
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@example.com"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "Test"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "init"], env=env, check=True)
+
+    def _cli(self, action, name="", data=None, ok=True):
+        args = [sys.executable, "-I", "-B", o.__file__, action]
+        if name:
+            args.append(name)
+        payload = b"" if data is None else json.dumps(data).encode("utf-8")
+        proc = subprocess.run(args, cwd=self.root, env=ws.git_env(), input=payload,
+                              capture_output=True, timeout=20)
+        out = json.loads(proc.stdout.decode("utf-8"))
+        if ok:
+            self.assertEqual(proc.returncode, 0, out)
+        else:
+            self.assertNotEqual(proc.returncode, 0, out)
+        return out
+
+    def test_defect_i_new_build_and_test_commands_recognized(self):
+        cases = [
+            ("riscv-wch-elf-gcc -c src/main.c -o main.o", [("build", "riscv-wch-elf-gcc")]),
+            ("riscv-none-embed-gcc -mcpu=rv32ec src/main.c -o fw.elf", [("build", "riscv-none-embed-gcc")]),
+            ("arm-none-eabi-g++ -std=c++17 src/app.cpp -o app.o", [("build", "arm-none-eabi-g++")]),
+            ('"C:/tools/riscv-wch-elf-gcc.exe" -c src/main.c', [("build", "riscv-wch-elf-gcc")]),
+            ("ninja", [("build", "ninja")]),
+            ("ninja -C build -j4 all", [("build", "ninja")]),
+            ("go build ./...", [("build", "go")]),
+            ("go test ./...", [("test", "go")]),
+            ("cargo check", [("build", "cargo")]),
+            ("cargo check --workspace", [("build", "cargo")]),
+            ("npm run test", [("test", "npm")]),
+            ("pnpm run test", [("test", "pnpm")]),
+            ("yarn run test --watch=false", [("test", "yarn")]),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(p.verification_commands(command), (expected, None))
+                row = {}
+                kind = expected[0][0]
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertTrue(row[kind + "_evidence"], (command, row))
+
+    def test_defect_i_non_build_and_info_commands_ignored(self):
+        ignored = [
+            "make clean",
+            "make distclean",
+            "make mrproper",
+            "make help",
+            "make -C fw -j4 clean",
+            "make -f custom.mk distclean",
+            "make -n",
+            "make -n all",
+            "make --dry-run",
+            "make -q",
+            "make --version",
+            "make -v",
+            "make --help",
+            "make -h",
+            "ninja -n",
+            "ninja -t clean",
+            "ninja -t targets",
+            "ninja clean",
+            "ninja --version",
+            "ninja --help",
+            "riscv-wch-elf-gcc --version",
+            "riscv-wch-elf-gcc --help",
+            "riscv-wch-elf-gcc -v",
+            "riscv-wch-elf-gcc -dumpversion",
+            "riscv-wch-elf-gcc -E src/main.c",
+            "gcc --version",
+            "g++ --help",
+            "cargo check --version",
+            "cargo check --help",
+            "cargo check --dry-run",
+            "go build -n ./...",
+            "go test -list . ./...",
+            "go test -c ./...",
+            "npm run test --version",
+            "pnpm run test --help",
+            "yarn run test --dry-run",
+            "cmake --build build --target clean",
+            "pio run -t clean",
+        ]
+        for command in ignored:
+            with self.subTest(command=command):
+                self.assertEqual(p.verification_commands(command), ([], None))
+                row = {}
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertFalse(row["build_evidence"], (command, row))
+                self.assertFalse(row["test_evidence"], (command, row))
+
+        compound = [
+            "make clean && make",
+            "make && make clean",
+            "riscv-wch-elf-gcc -c src/main.c && echo ok",
+            "cargo check && go test ./...",
+            "ninja | cat",
+            "go build; echo done",
+            "pnpm run test && echo ok",
+        ]
+        for command in compound:
+            with self.subTest(command=command):
+                checks, reason = p.verification_commands(command)
+                self.assertTrue(checks, command)
+                self.assertEqual(reason, "combined_command", (command, checks, reason))
+                row = {}
+                p.interpret(0, events(REPORT, [dict(command=command, exit_code=0)]), b"", row)
+                self.assertFalse(row["build_evidence"], (command, row))
+                self.assertFalse(row["test_evidence"], (command, row))
+
+    def test_defect_j_native_scope_check_blocks_outside_scope_and_ignores_artifacts(self):
+        self._init_git(b"*.o\n")
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- work", resolved_model="native-id", scope=["src/"]))
+        ident = setup["id"]
+        o.handle(self.root, "run", ident)
+        baseline_path = self.root / ws.STATE / "runs" / ident / "1/native-base.json"
+        self.assertTrue(baseline_path.is_file())
+
+        # In-scope edit + outside-scope edit + caches/tool dirs/git-ignored artifact.
+        self.file.write_bytes(b"edited\n")
+        self.readme.write_bytes(b"outside-edit\n")
+        (self.root / "build_out.o").write_bytes(b"ignored-obj\n")
+        (self.root / "__pycache__").mkdir()
+        (self.root / "__pycache__/tmp.pyc").write_bytes(b"pyc")
+        (self.root / ".pytest_cache").mkdir()
+        (self.root / ".pytest_cache/v").write_bytes(b"cache")
+        (self.root / "node_modules/pkg").mkdir(parents=True)
+        (self.root / "node_modules/pkg/index.js").write_bytes(b"js")
+
+        res = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(res["status"], "blocked")
+        self.assertEqual(res["report"]["issues"], ["outside_scope"])
+        self.assertEqual(res["report"]["outside_scope"], ["README.md"])
+        self.assertTrue(res["report"]["self_reported"])
+        self.assertEqual(res["report"]["verification"], {"build": "self_reported", "tests": "self_reported"})
+        self.assertTrue(res["metrics"]["self_reported"])
+        # Never revert files automatically.
+        self.assertEqual(self.readme.read_bytes(), b"outside-edit\n")
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+
+    def test_defect_j_native_baseline_persists_across_fix_and_retry(self):
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- work", resolved_model="native-id", scope=["src/"]))
+        ident = setup["id"]
+        o.handle(self.root, "run", ident)
+        baseline_path = self.root / ws.STATE / "runs" / ident / "1/native-base.json"
+        original_baseline = baseline_path.read_bytes()
+
+        self.file.write_bytes(b"edited\n")
+        self.readme.write_bytes(b"outside-1\n")
+        first = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(first["status"], "blocked")
+        self.assertEqual(first["report"]["outside_scope"], ["README.md"])
+
+        # fix + run retry must NOT overwrite the stage's original baseline index.
+        o.handle(self.root, "fix", ident, {"feedback": "check scope"})
+        o.handle(self.root, "run", ident)
+        self.assertEqual(baseline_path.read_bytes(), original_baseline)
+        self.file.write_bytes(b"edited-2\n")
+        second = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(second["status"], "blocked")
+        self.assertEqual(second["report"]["outside_scope"], ["README.md"])
+
+    def test_defect_j_native_acknowledge_outside_exits_blocked_and_tracks_re_edits(self):
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- work", resolved_model="native-id",
+            stages=[dict(tasks=["s1"], scope=["src/"]), dict(tasks=["s2"], scope=["src/"])]))
+        ident = setup["id"]
+        plan_path = self.root / setup["plan"]
+        o.handle(self.root, "run", ident)
+        self.file.write_bytes(b"edited\n")
+        self.readme.write_bytes(b"user-edit\n")
+        blocked = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["report"]["outside_scope"], ["README.md"])
+
+        # Wrong path list rejected.
+        with self.assertRaisesRegex(p.Failure, "outside_scope_mismatch"):
+            o.handle(self.root, "acknowledge-outside", ident,
+                     {"paths": ["other.md"], "reason": "wrong"})
+
+        ack = self._cli("acknowledge-outside", ident,
+                        {"paths": ["README.md"], "reason": "My own edit"})
+        self.assertEqual(ack["status"], "review")
+        self.assertEqual(ack["acknowledged_paths"], ["README.md"])
+        self.assertEqual(ack["remaining_issues"], [])
+        self.assertTrue(ack["report"]["self_reported"])
+        self.assertEqual(ack["report"]["verification"], {"build": "self_reported", "tests": "self_reported"})
+        self.assertEqual(self.readme.read_bytes(), b"user-edit\n")
+        self.assertIn("Status — review", plan_path.read_text(encoding="utf-8"))
+
+        # Retry without touching README.md again stays clean.
+        o.handle(self.root, "fix", ident, {"feedback": "polish"})
+        o.handle(self.root, "run", ident)
+        self.assertEqual(o.handle(self.root, "report", ident, dict(report=REPORT))["status"], "review")
+
+        # Editing README.md again after acknowledgement re-triggers outside_scope.
+        self.readme.write_bytes(b"user-edit-2\n")
+        o.handle(self.root, "fix", ident, {"feedback": "polish again"})
+        o.handle(self.root, "run", ident)
+        reblocked = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(reblocked["status"], "blocked")
+        self.assertEqual(reblocked["report"]["outside_scope"], ["README.md"])
+
+        o.handle(self.root, "acknowledge-outside", ident,
+                 {"paths": ["README.md"], "reason": "Second edit"})
+        self.assertEqual(o.handle(self.root, "accept", ident)["status"], "ready")
+
+        # Stage 2 creates a fresh baseline (previous acknowledged_outside cleared).
+        o.handle(self.root, "run", ident)
+        self.assertTrue((self.root / ws.STATE / "runs" / ident / "2/native-base.json").is_file())
+        self.readme.write_bytes(b"stage2-outside\n")
+        s2 = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(s2["status"], "blocked")
+        self.assertEqual(s2["report"]["outside_scope"], ["README.md"])
+
+    def test_defect_j_native_readonly_and_combined_issues(self):
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- inspect", resolved_model="native-id",
+            readonly=True, scope=[]))
+        ident = setup["id"]
+        o.handle(self.root, "run", ident)
+        (self.root / "notes.txt").write_bytes(b"oops\n")
+        (self.root / "__pycache__").mkdir()
+        (self.root / "__pycache__/ignored.pyc").write_bytes(b"pyc")
+        res = o.handle(self.root, "report", ident, dict(report=dict(REPORT, tests="failed")))
+        self.assertEqual(res["status"], "blocked")
+        self.assertIn("outside_scope", res["report"]["issues"])
+        self.assertIn("failed_tests", res["report"]["issues"])
+        self.assertEqual(res["report"]["outside_scope"], ["notes.txt"])
+
+        # Acknowledging notes.txt clears outside_scope but keeps failed_tests blocked.
+        ack = o.handle(self.root, "acknowledge-outside", ident,
+                       {"paths": ["notes.txt"], "reason": "My scratch file"})
+        self.assertEqual(ack["status"], "blocked")
+        self.assertEqual(ack["remaining_issues"], ["failed_tests"])
+        self.assertNotIn("outside_scope", ack["report"]["issues"])
+
+    def test_defect_j_native_legacy_without_baseline_and_skipped_claims(self):
+        setup = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- work", resolved_model="native-id", scope=["src/"]))
+        ident = setup["id"]
+        o.handle(self.root, "run", ident)
+        state_path = self.root / ws.STATE / "runs" / ident / "state.json"
+        baseline_path = self.root / ws.STATE / "runs" / ident / "1/native-base.json"
+        # Simulate a legacy delegated run saved before Stage 4 (no native_baseline).
+        state = json.loads(state_path.read_bytes())
+        state.pop("native_baseline", None)
+        ws.save(state_path, state)
+        baseline_path.unlink(missing_ok=True)
+        self.readme.write_bytes(b"legacy-edit\n")
+        res = o.handle(self.root, "report", ident, dict(report=REPORT))
+        self.assertEqual(res["status"], "review")
+        self.assertTrue(res["report"]["self_reported"])
+        self.assertEqual(res["report"]["verification"], {"build": "self_reported", "tests": "self_reported"})
+
+        # A legacy run already mid-stage (stage_attempt >= 1, no baseline) must NOT capture a baseline on retry.
+        o.handle(self.root, "fix", ident, {"feedback": "one more"})
+        o.handle(self.root, "run", ident)
+        self.assertFalse(baseline_path.exists())
+        skipped = o.handle(self.root, "report", ident, dict(report=dict(REPORT, build="skipped", tests="skipped")))
+        self.assertEqual(skipped["status"], "review")
+        self.assertNotIn("self_reported", skipped["report"])
+        self.assertNotIn("verification", skipped["report"])
+
+
 class CatalogNetwork(unittest.TestCase):
     def test_endpoint_check(self):
         model = "z-ai/glm-5.3-flash"

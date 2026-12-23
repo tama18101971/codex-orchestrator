@@ -317,3 +317,19 @@ $id = '0123456789abcdef'
 - Повторите `accept ID`, чтобы завершить приёмку. Если `state.json` уже равен `new_state`, приёмка состоялась: файлы проекта не сверяются и не перезаписываются, дописывается только план и удаляется `accept-tx.json`.
 - Если `state.json` ещё равен `old_state` и какие-то файлы не равны ни `base`, ни `work`, `accept ID` останавливается с `project_changed`, перечисляя `conflicting_paths` и подсказывая оба действия (`accept ID` после разрешения конфликтов и `accept ID --abort`).
 - Команду `accept ID --abort` выполняйте **только по явной просьбе пользователя**. Она возвращает к `base` только файлы, всё ещё равные `work`, не трогает чужие изменения, удаляет `accept-tx.json`, оставляет этап в `review` и возвращает `reverted_paths`, `already_base_paths` и `conflicting_paths`. Прерванная отмена записывает `aborting: true`, чтобы обычный `accept ID` отказывал с `accept_pending` до повторного `accept ID --abort`. Если `state.json` уже равен `new_state`, `--abort` отказывает с `accept_already_committed`. После завершения отмены и разрешения конфликтов работают `refresh-base` и повторный `accept`.
+
+### Проверка `scope` для `provider=openai` и `acknowledge-outside`
+
+При первом `run` этапа встроенного исполнителя контроллер сохраняет индекс допустимых файлов проекта в `.codex-orchestrator/runs/<id>/<stage>/native-base.json` (исключая кэши, каталоги инструментов/артефактов и игнорируемые Git файлы) и не обновляет его при `fix` и повторах. При `report` любые допустимые изменения вне `scope` (при `readonly: true` — любые) переводят этап в `blocked` с issue `outside_scope` и отсортированным списком файлов без отката. Не-`skipped` поля `build`/`tests` помечаются `self_reported: true` и `verification` (`"self_reported"`). Старые запуски без индекса продолжают работать.
+
+Если пользователь подтверждает, что перечисленные файлы были его собственными правками, выйти из `blocked` можно командой `acknowledge-outside ID`:
+
+```json
+{"paths":["README.md"],"reason":"Собственная правка во время этапа"}
+```
+
+Список `paths` должен точно совпадать с текущим списком неподтверждённых `outside_scope` (иначе `outside_scope_mismatch`). Команда фиксирует текущие отпечатки файлов без изменения проекта, снимает `outside_scope` (переводя этап в `review`, если других проблем нет, либо оставляя оставшиеся в `blocked`) и снова срабатывает, если подтверждённый файл изменится повторно.
+
+### Особенности распознавания команд
+
+`provider.verification_commands` распознаёт кросс-компиляторы `*-gcc` и `*-g++` (в том числе `riscv-wch-elf-gcc` и `riscv-none-embed-gcc`), `ninja`, `go build`, `go test`, `cargo check` и `npm`/`pnpm`/`yarn run test`. Команды без сборки и справочные флаги (`make clean`/`distclean`/`mrproper`/`help`, `make -n`/`-q`/`-v`/`-t`, `ninja -n`/`-t`/`clean`, `--version`, `--help`, `-h`, `-V`, `--dry-run`, `gcc -v`/`-dumpversion`/`-E`, `cargo check --dry-run`, `cargo test --list`/`--no-run`, `go build -n`, `go test -list`/`-c`, `cmake --build --target clean`, `pio run -t clean`) не считаются подтверждением. Составные команды по-прежнему получают `combined_command` и не подтверждают результат.

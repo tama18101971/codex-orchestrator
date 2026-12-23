@@ -343,7 +343,8 @@ def _build_accepted_state(state):
     index = state["stage"]
     updated = copy.deepcopy(state)
     updated.pop("host_log", None)
-    for key in ("host_checks", "preflight", "interim_report", "sandbox_probe"):
+    for key in ("host_checks", "preflight", "interim_report", "sandbox_probe",
+                "native_baseline", "acknowledged_outside"):
         updated.pop(key, None)
     updated.pop("interruption", None)
     updated.pop("interruption_detail", None)
@@ -1319,6 +1320,99 @@ def stage_base_refreshes(state):
     return [item for item in state.get("base_refreshes", []) if item["stage"] == state["stage"] + 1]
 
 
+def _mark_native_self_reported(report):
+    unconfirmed = {k: "self_reported" for k in ("build", "tests") if report.get(k) != "skipped"}
+    if unconfirmed:
+        report["self_reported"] = True
+        report["verification"] = unconfirmed
+    return unconfirmed
+
+
+def _load_native_baseline(root, state):
+    try:
+        data = json.loads(ws.child(root, state["native_baseline"]).read_bytes())
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or data.get("stage") != state["stage"] + 1
+                or not isinstance(data.get("files"), dict)
+                or any(not isinstance(k, str) or not isinstance(v, str) for k, v in data["files"].items())):
+            raise ValueError
+        return data
+    except (OSError, ValueError, TypeError, Failure):
+        raise Failure("native_baseline_changed") from None
+
+
+def _native_outside_scope(root, state, baseline, project_idx):
+    before = baseline["files"]
+    ack = state.get("acknowledged_outside", {})
+    changed = sorted(f for f in before.keys() | project_idx.keys()
+                     if before.get(f) != project_idx.get(f)
+                     and not (f in ack and project_idx.get(f) == ack[f]))
+    if state["readonly"]:
+        return changed
+    scope = state["stages"][state["stage"]]["scope"]
+    return [f for f in changed if not ws.matches(f, scope)]
+
+
+def acknowledge_outside(root, run, state, data):
+    """Explicitly acknowledge out-of-scope edits on a native blocked stage without reverting files."""
+    if state["provider"] != "openai":
+        raise Failure("native_only")
+    if state["status"] != "blocked":
+        raise Failure("invalid_phase", state["status"])
+    issues = state.get("report", {}).get("issues", [])
+    if "outside_scope" not in issues:
+        raise Failure("no_outside_scope")
+    if "native_baseline" not in state:
+        raise Failure("native_baseline_missing")
+    if not isinstance(data, dict) or set(data) != {"paths", "reason"}:
+        raise Failure("invalid_acknowledgement")
+    paths, reason = data["paths"], data["reason"]
+    if (not isinstance(reason, str) or not reason.strip()
+            or not isinstance(paths, list) or not paths
+            or any(not isinstance(name, str) or not name for name in paths)
+            or len({os.path.normcase(name) for name in paths}) != len(paths)):
+        raise Failure("invalid_acknowledgement")
+    for name in paths:
+        ws.child(root, name)
+    baseline = _load_native_baseline(root, state)
+    project_idx = ws.project_index(root, None)
+    actual = _native_outside_scope(root, state, baseline, project_idx)
+    requested = sorted(paths)
+    if requested != actual:
+        raise Failure("outside_scope_mismatch", dict(actual=actual, requested=requested))
+    updated = copy.deepcopy(state)
+    ack = dict(updated.get("acknowledged_outside", {}))
+    for name in requested:
+        ack[name] = project_idx.get(name)
+    updated["acknowledged_outside"] = ack
+    updated.setdefault("outside_acknowledgements", []).append(dict(
+        stage=state["stage"] + 1, paths=requested, reason=reason, timestamp=provider.utc_now()))
+    remaining = [item for item in issues if item != "outside_scope"]
+    if remaining:
+        report = {k: v for k, v in updated["report"].items() if k not in ("outside_scope", "hint")}
+        report["issues"] = remaining
+        updated["report"] = report
+        updated["status"] = "blocked"
+    else:
+        prior = updated.pop("executor_report", None)
+        if isinstance(prior, dict):
+            report = dict(prior)
+        else:
+            report = {k: v for k, v in updated["report"].items() if k not in ("issues", "outside_scope", "hint")}
+            report["status"] = "done"
+        _mark_native_self_reported(report)
+        updated["report"] = report
+        updated["status"] = "review"
+        if len(report.get("done", [])) >= len(updated["done"]):
+            updated["done"] = list(report["done"])
+    if updated["status"] != state["status"]:
+        update_plan(root, run, state, updated)
+    else:
+        persist(root, run, updated)
+    return dict(status=updated["status"], acknowledged_paths=requested,
+                remaining_issues=remaining, report=updated["report"])
+
+
 def refresh_base(root, run, folder, state, data):
     if state["provider"] != "openrouter" or state["status"] not in ("awaiting_verify", "review"):
         raise Failure("invalid_phase", state["status"])
@@ -1763,6 +1857,8 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         return check_plan(update_plan(root, run, state, dict(state, stages=stages)))
     if action == "refresh-base":
         return refresh_base(root, run, folder, state, data)
+    if action == "acknowledge-outside":
+        return acknowledge_outside(root, run, state, data)
     if action == "host-check":
         if native or phase not in ("review", "blocked", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
@@ -1896,12 +1992,17 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
                 raise
             row["sandbox_probe"] = probe["status"]
         state.pop("budget_pause", None)
+        first_native_run = native and "native_baseline" not in state and not state.get("stage_attempt")
         state.update(attempt=state["attempt"] + 1, start=time.time(),
                      stage_attempt=state.get("stage_attempt", state["attempt"] if not index else 0) + 1)
         if not native:
             row.update(attempt=state["attempt"], stage_attempt=state["stage_attempt"])
         state.pop("executor_report", None)
         if native:
+            if first_native_run:
+                baseline_path = ws.child(folder, "native-base.json")
+                ws.save(baseline_path, dict(version=1, stage=index + 1, files=ws.project_index(root, None)))
+                state["native_baseline"] = baseline_path.relative_to(root).as_posix()
             state["status"] = "delegated"
             persist(root, run, state)
             return {"model": state["model"], "effort": state["effort"], "message": assignment(state)}
@@ -1959,6 +2060,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
     else:
         raise Failure("unknown_action")
     original = report
+    native_outside = []
     if not native:
         report = report.copy()
         if row.get("checklist_invalid"):
@@ -1988,6 +2090,21 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         persist(root, run, state)
         record(root, row)
         raise
+    if native:
+        report = report.copy()
+        unconfirmed = _mark_native_self_reported(report)
+        if unconfirmed:
+            row["self_reported"] = True
+            row["verification"] = unconfirmed
+        if "native_baseline" in state:
+            baseline = _load_native_baseline(root, state)
+            native_outside = _native_outside_scope(root, state, baseline, ws.project_index(root, None))
+            if native_outside:
+                issues.append("outside_scope")
+                report["outside_scope"] = native_outside
+                report["hint"] = (f"If these edits are intentional, confirm them with "
+                                  f"'acknowledge-outside {state['id']}' listing exact paths and reason.")
+                row["outside_scope"] = native_outside
     state["status"] = "blocked" if issues else "review"
     if requirements(state) and not issues:
         state["status"] = "awaiting_verify"
@@ -2288,7 +2405,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version="Codex Orchestrator " + SKILL_VERSION)
-    parser.add_argument("action", choices=["bundle-preview", "bundle-import", "plan-checks", "refresh-base", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
+    parser.add_argument("action", choices=["bundle-preview", "bundle-import", "plan-checks", "refresh-base", "acknowledge-outside", "host-check", "pytest-plugins", "init", "parse", "usage", "check", "probe", "status", "resume", "run", "report",
                                           "fix", "diff", "review", "verify", "accept", "record", "experiment"])
     parser.add_argument("name", nargs="?", default="")
     parser.add_argument("--timeout", type=int, default=provider.DEFAULT_TIMEOUT,
@@ -2314,7 +2431,7 @@ def main():
         if args.abort and args.action != "accept":
             raise Failure("invalid_flag", "--abort")
         if args.independent or args.action in (
-                "bundle-preview", "bundle-import", "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
+                "bundle-preview", "bundle-import", "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "acknowledge-outside", "host-check",
                 "verify", "record", "experiment"):
             raw = "" if args.action == "resume" and sys.stdin.isatty() else sys.stdin.buffer.read().decode("utf-8-sig")
             if args.independent and not raw.strip():

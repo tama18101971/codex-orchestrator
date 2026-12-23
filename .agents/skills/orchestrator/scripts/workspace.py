@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 from provider import Failure, KEY
 
@@ -89,9 +90,18 @@ def lock(root):
     try:
         yield
     finally:
-        if wrote_owner:
-            owner_path.unlink(missing_ok=True)
-        path.rmdir()
+        try:
+            if wrote_owner:
+                for attempt in range(20):
+                    try:
+                        owner_path.unlink(missing_ok=True)
+                        break
+                    except PermissionError:
+                        if attempt == 19:
+                            break
+                        time.sleep(0.01)
+        finally:
+            path.rmdir()
 
 
 def eligible(name):

@@ -872,14 +872,109 @@ SHELL_BOUNDARY = re.compile(
     | (?P<sep>[;\n]|&&|\|+|(?<![<>])&)""",
     re.M | re.S | re.X)
 BUILD_CHECK = re.compile(
-    r"(?:(?:pio|platformio)\s+run|make|gcc|g\+\+|clang\+*|cargo build|"
-    r"cmake --build|dotnet build|add-type|npm run build)(?=\s|$)")
+    r"(?:(?:pio|platformio)\s+run|make|ninja|(?:[\w.+-]+-)?(?:gcc|g\+\+)|clang\+*|"
+    r"go\s+build|cargo\s+(?:build|check)|cmake\s+--build|dotnet\s+build|add-type|npm\s+run\s+build)(?=\s|$)")
 TEST_CHECK = re.compile(
     r"(?:(?:python[3.0-9]*|py)(?:\s+-[beiopsux]+)*\s+"
     r"(?:-m\s+(?P<module>unittest|pytest)|(?P<script>[\w./\\-]*test[\w.-]*\.py))|"
-    r"pytest|ctest|(?:npm|cargo|dotnet|pio|platformio)\s+test|(?P<ps_script>test[\w.-]*\.ps1))(?=\s|$)")
+    r"pytest|ctest|go\s+test|(?:npm|pnpm|yarn)\s+run\s+test|"
+    r"(?:npm|cargo|dotnet|pio|platformio)\s+test|(?P<ps_script>test[\w.-]*\.ps1))(?=\s|$)")
 PYTEST_INFO = re.compile(r"(?:^|\s)(?:--collect-only|--co|--version|--help|-h|-V)(?=\s|$)")
+_COMMON_INFO_FLAGS = {"--version", "--help", "-h", "-V", "--dry-run"}
+_NON_BUILD_TARGETS = {
+    "clean", "distclean", "mrproper", "realclean", "clobber", "mostlyclean",
+    "uninstall", "help", "usage", "version", "info", "list", "tags", "ctags", "etags", "cscope",
+}
+_MAKE_VALUE_OPTS = {
+    "-C", "-f", "-I", "-o", "-W", "-l", "--directory", "--file", "--makefile",
+    "--include-dir", "--old-file", "--assume-old", "--what-if", "--new-file", "--assume-new",
+}
+_NINJA_VALUE_OPTS = {"-C", "-f", "-j", "-k", "-l", "-d", "-w"}
+_SOURCE_OR_OBJ_EXT = (".c", ".cc", ".cpp", ".cxx", ".s", ".o", ".obj")
 LITERAL_PATH = re.compile(r"""(?:'[^']*'|"[^"$`]*")""")
+
+
+def _is_non_build_target(target):
+    low = target.lower()
+    return low in _NON_BUILD_TARGETS or bool(re.fullmatch(r"(?:clean[-_].+|.+[-_]clean)", low))
+
+
+def _target_flag_values(tokens):
+    targets = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-t", "--target") and i + 1 < len(tokens):
+            targets.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--target="):
+            targets.append(tok.split("=", 1)[1])
+        i += 1
+    return targets
+
+
+def _is_non_build_invocation(kind, tool, args):
+    if tool == "pytest" and PYTEST_INFO.search(args):
+        return True
+    try:
+        tokens = shlex.split(args, posix=True)
+    except ValueError:
+        tokens = args.split()
+    if any(tok in _COMMON_INFO_FLAGS for tok in tokens):
+        return True
+    if tool in ("make", "ninja"):
+        skip_next = False
+        targets = []
+        for idx, tok in enumerate(tokens):
+            if skip_next:
+                skip_next = False
+                continue
+            if tool == "ninja" and (tok == "-t" or tok.startswith("-t")):
+                return True
+            if tok in (("-n", "--just-print", "--recon", "-v", "-p", "--print-data-base",
+                        "-q", "--question", "-t", "--touch") if tool == "make" else ("-n",)):
+                return True
+            if tool == "make" and tok == "-j":
+                if idx + 1 < len(tokens) and tokens[idx + 1].isdigit():
+                    skip_next = True
+                continue
+            if tok in (_MAKE_VALUE_OPTS if tool == "make" else _NINJA_VALUE_OPTS):
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            if tool == "make" and "=" in tok:
+                continue
+            targets.append(tok)
+        return bool(targets) and all(_is_non_build_target(t) for t in targets)
+    if tool == "gcc" or tool == "g++" or tool.endswith(("-gcc", "-g++")) or tool.startswith("clang"):
+        if any(tok in ("--target-help", "-dumpversion", "-dumpfullversion", "-dumpmachine",
+                       "-dumpspecs", "-E", "-M", "-MM") or tok.startswith("-print-") for tok in tokens):
+            return True
+        has_input = any(not tok.startswith("-") and tok.lower().endswith(_SOURCE_OR_OBJ_EXT) for tok in tokens)
+        if "-v" in tokens and not has_input:
+            return True
+    if tool == "cargo":
+        if "--list" in tokens or (kind == "test" and "--no-run" in tokens):
+            return True
+    if tool == "go":
+        if "-n" in tokens or (kind == "test" and ("-list" in tokens or "-c" in tokens)):
+            return True
+    if tool == "ctest" and any(tok in ("-N", "--show-only") for tok in tokens):
+        return True
+    if tool in ("npm", "pnpm", "yarn") and "-v" in tokens:
+        return True
+    if tool == "cmake":
+        targets = _target_flag_values(tokens)
+        if targets and all(_is_non_build_target(t) for t in targets):
+            return True
+    if tool in ("pio", "platformio"):
+        targets = _target_flag_values(tokens)
+        if targets and all(_is_non_build_target(t) or t.lower() in ("nobuild", "size", "compiledb", "checkprogsize")
+                           for t in targets):
+            return True
+    return False
 
 
 def executable_name(token):
@@ -963,11 +1058,13 @@ def verification_commands(command, shape=None):
             unresolved = True
             checks.append(("test", "pytest"))
         elif check := TEST_CHECK.match(invocation):
-            tool = check["module"] or ("test_script" if check["script"] or check["ps_script"] else tool)
-            if tool == "pytest" and PYTEST_INFO.search(args):
+            check_tool = check["module"] or ("test_script" if check["script"] or check["ps_script"] else tool)
+            if _is_non_build_invocation("test", check_tool, args):
                 continue
-            checks.append(("test", tool))
+            checks.append(("test", check_tool))
         elif BUILD_CHECK.match(invocation):
+            if _is_non_build_invocation("build", tool, args):
+                continue
             checks.append(("build", tool))
         else:
             continue

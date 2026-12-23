@@ -317,3 +317,19 @@ The attempt number and correction limit are preserved. Prior `host_log`, `local_
 - Repeat `accept ID` to finish the acceptance. If `state.json` already equals `new_state`, acceptance has already committed: project files are neither rechecked nor overwritten, and recovery only finishes the plan update and removes `accept-tx.json`.
 - If `state.json` is still `old_state` and one or more files match neither `base` nor `work`, `accept ID` fails with `project_changed` listing `conflicting_paths` and suggesting both `accept ID` (after resolving conflicts) and `accept ID --abort`.
 - Run `accept ID --abort` **only on explicit user request**. It restores only files still equal to `work` back to `base`, leaves foreign edits untouched, removes `accept-tx.json`, leaves the stage in `review`, and returns `reverted_paths`, `already_base_paths`, and `conflicting_paths`. An interrupted rollback records `aborting: true` so normal `accept ID` refuses with `accept_pending` until `accept ID --abort` finishes. Once `state.json` equals `new_state`, `--abort` refuses with `accept_already_committed`. After rollback completes, `refresh-base` and a new `accept` can proceed (once conflicts are resolved).
+
+### Native (`provider=openai`) scope checks and `acknowledge-outside`
+
+On the first `run` of a native stage, the controller saves the eligible project index in `.codex-orchestrator/runs/<id>/<stage>/native-base.json` (excluding caches, tool/artifact directories, and Git-ignored artifacts) and keeps it unchanged across `fix` and retry runs. At `report`, any eligible change outside `scope` (or any eligible change for `readonly: true`) blocks the stage with issue `outside_scope` and the sorted file list without reverting anything. Non-skipped `build`/`tests` claims are marked `self_reported: true` and `verification` (`"self_reported"`). Legacy native runs started without a baseline continue to work.
+
+If the user confirms the listed `outside_scope` changes were intentional edits made outside the executor, exit `blocked` explicitly with `acknowledge-outside ID`:
+
+```json
+{"paths":["README.md"],"reason":"My own edit made during the stage"}
+```
+
+`paths` must exactly match the current unacknowledged `outside_scope` list (otherwise `outside_scope_mismatch`). The command records each file's current fingerprint without modifying project files, clears `outside_scope` (returning to `review` when no other issues remain, or staying `blocked` with remaining issues), and re-triggers `outside_scope` if an acknowledged file changes again.
+
+### Command recognition notes
+
+`provider.verification_commands` recognizes cross-compilers matching `*-gcc` and `*-g++` (such as `riscv-wch-elf-gcc` and `riscv-none-embed-gcc`), `ninja`, `go build`, `go test`, `cargo check`, and `npm`/`pnpm`/`yarn run test`. Non-building and info-only commands (`make clean`/`distclean`/`mrproper`/`help`, `make -n`/`-q`/`-v`/`-t`, `ninja -n`/`-t`/`clean`, `--version`, `--help`, `-h`, `-V`, `--dry-run`, `gcc -v`/`-dumpversion`/`-E`, `cargo check --dry-run`, `cargo test --list`/`--no-run`, `go build -n`, `go test -list`/`-c`, `cmake --build --target clean`, `pio run -t clean`) do not confirm results. Compound commands still return `combined_command` and do not confirm results.
