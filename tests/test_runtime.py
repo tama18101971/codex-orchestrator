@@ -2968,6 +2968,708 @@ class Stage2Defects(unittest.TestCase):
         self.assertEqual(stats["provider_seconds"], 1.5)
 
 
+class Stage3Defects(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "project"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        self.file = self.root / "src/main.c"
+        self.file.write_bytes(b"base\n")
+        self.enterContext(patch.object(os, "environ", dict(os.environ) | {
+            p.KEY: SECRET, "CODEX_HOME": "wrong"}))
+        self.enterContext(patch.object(p, "catalog", return_value=INFO))
+        self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
+        self.enterContext(patch.object(p, "key_usage", return_value=None))
+        self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(_stub_unpinned_route(self))
+
+    def _init_git(self, ignore=b"*.o\n"):
+        (self.root / ".gitignore").write_bytes(ignore)
+        env = ws.git_env()
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "t@example.com"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "Test"], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], env=env, check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "init"], env=env, check=True)
+
+    def _cli(self, action, name="", data=None, ok=True, extra_args=()):
+        args = [sys.executable, "-I", "-B", o.__file__, action]
+        if name:
+            args.append(name)
+        args.extend(extra_args)
+        payload = b"" if data is None else json.dumps(data).encode("utf-8")
+        proc = subprocess.run(args, cwd=self.root, env=ws.git_env(), input=payload,
+                              capture_output=True, timeout=20)
+        out = json.loads(proc.stdout.decode("utf-8"))
+        if ok:
+            self.assertEqual(proc.returncode, 0, out)
+        else:
+            self.assertNotEqual(proc.returncode, 0, out)
+        return out
+
+    def _edit_worker(self, content=b"edited\n", report=None):
+        def worker(args, prompt, work, env, timeout, stats=None):
+            (work / "src/main.c").write_bytes(content)
+            return 0, events(report or REPORT), b""
+        return worker
+
+    def _setup_multistage_review(self, required_checks=None, with_git=True):
+        dep = self.root / "shared.py"
+        dep.write_bytes(b"old dependency\n")
+        if with_git:
+            self._init_git(b"*.o\n")
+        stage1 = dict(tasks=["task 1"], scope=["src/"], read_scope=["shared.py"])
+        if required_checks is not None:
+            stage1["required_checks"] = required_checks
+        stage2 = dict(tasks=["task 2"], scope=["src/"])
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work",
+            stages=[stage1, stage2]))
+        ident = setup["id"]
+        with patch.object(p, "process", side_effect=self._edit_worker(
+                report=dict(REPORT, build="skipped", tests="skipped") if required_checks else REPORT)):
+            result = o.handle(self.root, "run", ident)
+        return ident, setup["plan"], dep, result
+
+    def test_defect_f_refresh_base_in_review_invalidates_verification_and_requires_rerun(self):
+        ident, plan_rel, dep, run_res = self._setup_multistage_review(
+            required_checks={"K.tests": "tests"}, with_git=True)
+        self.assertEqual(run_res["status"], "awaiting_verify")
+        old_digest = run_res["changes"]["digest"]
+        o.handle(self.root, "host-check", ident,
+                 dict(event="start", id="K.tests", digest=old_digest, command="pytest -q", unsandboxed=True))
+        o.handle(self.root, "host-check", ident,
+                 dict(event="finish", id="K.tests", digest=old_digest, exit_code=0, summary="3 passed"))
+        verified = o.handle(self.root, "verify", ident, dict(
+            digest=old_digest, reason="host", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        self.assertEqual(verified["status"], "review")
+        self.assertIn("local_verification", verified["report"])
+        self.assertIn("verify_report", verified["report"])
+
+        folder = self.root / ws.STATE / "runs" / ident / "1"
+        run_dir = self.root / ws.STATE / "runs" / ident
+        plan_path = self.root / plan_rel
+        # Ignored artifact added after review must NOT trigger review_changed.
+        (folder / "work/src/gen.o").write_bytes(b"obj\n")
+        dep.write_bytes(b"new dependency\n")
+
+        refreshed = self._cli("refresh-base", plan_rel, dict(
+            digest=old_digest, paths=["shared.py"], reason="dependency fix in review"))
+        self.assertEqual(refreshed["status"], "awaiting_verify")
+        new_digest = refreshed["changes"]["digest"]
+        self.assertNotEqual(new_digest, old_digest)
+        self.assertEqual(refreshed["changes"].get("ignored_artifacts"), ["src/gen.o"])
+        self.assertEqual(refreshed["pending_verify"], {"K.tests": "tests"})
+
+        status = o.handle(self.root, "status", ident)
+        self.assertEqual(status["status"], "awaiting_verify")
+        self.assertNotIn("local_verification", status["report"])
+        self.assertNotIn("verify_report", status["report"])
+        self.assertEqual(status["host_progress"]["runs"], {})
+        self.assertEqual(status["base_refreshes"], [refreshed["base_refresh"]])
+        raw_state = json.loads((run_dir / "state.json").read_bytes())
+        self.assertEqual(plan_path.read_bytes(), o.markdown(raw_state))
+        self.assertEqual(raw_state["previous_reviews"][-1]["report"]["local_verification"]["digest"], old_digest)
+        self.assertEqual(raw_state["past_host_logs"][-1]["digest"], old_digest)
+
+        # Previous verification and host checks are invalid; accept must fail until re-verified.
+        with self.assertRaisesRegex(p.Failure, "verify_required"):
+            o.handle(self.root, "accept", ident)
+        with self.assertRaisesRegex(p.Failure, "review_changed"):
+            o.handle(self.root, "verify", ident, dict(
+                digest=old_digest, reason="stale", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        with self.assertRaisesRegex(p.Failure, "missing_required_checks"):
+            o.handle(self.root, "verify", ident, dict(
+                digest=new_digest, reason="host", checks=["recorded"], report=dict(REPORT, build="skipped")))
+
+        o.handle(self.root, "host-check", ident,
+                 dict(event="start", id="K.tests", digest=new_digest, command="pytest -q", unsandboxed=True))
+        o.handle(self.root, "host-check", ident,
+                 dict(event="finish", id="K.tests", digest=new_digest, exit_code=0, summary="4 passed"))
+        reverified = o.handle(self.root, "verify", ident, dict(
+            digest=new_digest, reason="rechecked", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        self.assertEqual(reverified["status"], "review")
+        saved_verify = json.loads((self.root / reverified["report"]["verify_report"]).read_bytes())
+        self.assertEqual(saved_verify["report"]["local_verification"]["digest"], new_digest)
+        self.assertEqual(saved_verify["base_refreshes"], [refreshed["base_refresh"]])
+        self.assertEqual(saved_verify["previous_runs"][-1]["digest"], old_digest)
+
+        receipt = o.handle(self.root, "accept", ident)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertEqual(receipt["transferred_paths"], ["src/main.c"])
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        self.assertEqual(dep.read_bytes(), b"new dependency\n")
+        self.assertFalse((self.root / "src/gen.o").exists())
+
+    def test_defect_f_refresh_base_in_review_without_required_checks_and_overlap(self):
+        dep = self.root / "shared.py"
+        dep.write_bytes(b"old\n")
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work",
+            scope=["src/"], read_scope=["shared.py"]))
+        ident = setup["id"]
+        with patch.object(p, "process", side_effect=self._edit_worker()):
+            run_res = o.handle(self.root, "run", ident)
+        self.assertEqual(run_res["status"], "review")
+        old_digest = run_res["changes"]["digest"]
+        verified = o.handle(self.root, "verify", ident, dict(
+            digest=old_digest, reason="host", unsandboxed=True, report=dict(REPORT, build="skipped"),
+            checks=[dict(kind="tests", command="pytest -q", exit_code=0, summary="1 passed")]))
+        self.assertIn("local_verification", verified["report"])
+        self.assertIn("verify_report", verified["report"])
+
+        # Overlap with executor file must still be refused in review.
+        self.file.write_bytes(b"conflict\n")
+        dep.write_bytes(b"new\n")
+        with self.assertRaisesRegex(p.Failure, "base_refresh_overlap"):
+            o.handle(self.root, "refresh-base", ident, dict(
+                digest=old_digest, paths=["shared.py", "src/main.c"], reason="overlap"))
+        self.file.write_bytes(b"base\n")
+
+        refreshed = o.handle(self.root, "refresh-base", ident, dict(
+            digest=old_digest, paths=["shared.py"], reason="dep update"))
+        # Without required_checks, refresh-base in review keeps status='review' while invalidating verification.
+        self.assertEqual(refreshed["status"], "review")
+        status = o.handle(self.root, "status", ident)
+        self.assertEqual(status["status"], "review")
+        self.assertNotIn("local_verification", status["report"])
+        self.assertNotIn("verify_report", status["report"])
+        raw_state = json.loads((self.root / ws.STATE / "runs" / ident / "state.json").read_bytes())
+        self.assertEqual(raw_state["previous_reviews"][-1]["report"]["local_verification"]["digest"], old_digest)
+        # Re-verify on new digest still works, and accept works too.
+        o.handle(self.root, "verify", ident, dict(
+            digest=refreshed["changes"]["digest"], reason="rechecked", unsandboxed=True,
+            report=dict(REPORT, build="skipped"),
+            checks=[dict(kind="tests", command="pytest -q", exit_code=0, summary="1 passed")]))
+        self.assertEqual(o.handle(self.root, "accept", ident)["status"], "complete")
+
+        # Also verify direct accept works right after refresh-base in review without required_checks.
+        dep.write_bytes(b"old\n")
+        setup2 = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work",
+            scope=["src/"], read_scope=["shared.py"]))
+        ident2 = setup2["id"]
+        with patch.object(p, "process", side_effect=self._edit_worker(b"edited2\n")):
+            run_res2 = o.handle(self.root, "run", ident2)
+        dep.write_bytes(b"new2\n")
+        refreshed2 = o.handle(self.root, "refresh-base", ident2, dict(
+            digest=run_res2["changes"]["digest"], paths=["shared.py"], reason="dep update"))
+        self.assertEqual(refreshed2["status"], "review")
+        self.assertEqual(o.handle(self.root, "accept", ident2)["status"], "complete")
+        self.assertEqual(self.file.read_bytes(), b"edited2\n")
+        self.assertEqual(dep.read_bytes(), b"new2\n")
+
+    def test_defect_f_refresh_base_in_review_active_host_check_and_plan_rollback(self):
+        ident, plan_rel, dep, run_res = self._setup_multistage_review(
+            required_checks={"K.tests": "tests"}, with_git=False)
+        old_digest = run_res["changes"]["digest"]
+        o.handle(self.root, "host-check", ident,
+                 dict(event="start", id="K.tests", digest=old_digest, command="pytest -q", unsandboxed=True))
+        o.handle(self.root, "host-check", ident,
+                 dict(event="finish", id="K.tests", digest=old_digest, exit_code=0, summary="1 passed"))
+        o.handle(self.root, "verify", ident, dict(
+            digest=old_digest, reason="host", checks=["recorded"], report=dict(REPORT, build="skipped")))
+        dep.write_bytes(b"new dependency\n")
+
+        # Active host-check blocks refresh-base even in review (before local_verification is recorded).
+        dep.write_bytes(b"old dependency\n")
+        ident_hc, _, dep_hc, run_hc = self._setup_multistage_review(
+            required_checks={"K.tests": "tests"}, with_git=False)
+        hc_digest = run_hc["changes"]["digest"]
+        o.handle(self.root, "host-check", ident_hc,
+                 dict(event="start", id="K.tests", digest=hc_digest, command="pytest -q", unsandboxed=True))
+        # Simulate review state (without local_verification) holding an active host_log.
+        hc_state_path = self.root / ws.STATE / "runs" / ident_hc / "state.json"
+        hc_state = json.loads(hc_state_path.read_bytes())
+        hc_state["status"] = "review"
+        ws.save(hc_state_path, hc_state)
+        (self.root / ws.STATE / "plans" / f"{ident_hc}.md").write_bytes(o.markdown(hc_state))
+        dep_hc.write_bytes(b"new dependency\n")
+        with self.assertRaisesRegex(p.Failure, "host_check_active"):
+            o.handle(self.root, "refresh-base", ident_hc, dict(
+                digest=hc_digest, paths=["shared.py"], reason="dep update"))
+        o.handle(self.root, "host-check", ident_hc,
+                 dict(event="finish", id="K.tests", digest=hc_digest, exit_code=0, summary="1 passed"))
+        # Restore dep for main run_dir rollback check.
+        dep.write_bytes(b"new dependency\n")
+
+        folder = self.root / ws.STATE / "runs" / ident / "1"
+        run_dir = self.root / ws.STATE / "runs" / ident
+        plan_path = self.root / plan_rel
+        before_state = (run_dir / "state.json").read_bytes()
+        before_plan = plan_path.read_bytes()
+        real_atomic = ws.atomic
+
+        def fail_plan(path, content):
+            if path == plan_path:
+                raise OSError("plan write failure")
+            real_atomic(path, content)
+
+        with patch.object(ws, "atomic", side_effect=fail_plan), self.assertRaises(OSError):
+            o.handle(self.root, "refresh-base", ident, dict(
+                digest=old_digest, paths=["shared.py"], reason="dep update"))
+        self.assertEqual((run_dir / "state.json").read_bytes(), before_state)
+        self.assertEqual(plan_path.read_bytes(), before_plan)
+        self.assertFalse((run_dir / "plan-update.json").exists())
+        for side in ("base", "work"):
+            self.assertEqual((folder / side / "shared.py").read_bytes(), b"old dependency\n")
+
+    def _setup_multifile_review(self, stages_count=2):
+        (self.root / "src/a.c").write_bytes(b"a-base\n")
+        (self.root / "src/b.c").write_bytes(b"b-base\n")
+        (self.root / "src/old.c").write_bytes(b"old-base\n")
+        stages = [dict(tasks=["edit files"], scope=["src/"]) for _ in range(stages_count)]
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work",
+            stages=stages))
+        ident = setup["id"]
+
+        def worker(args, prompt, work, env, timeout, stats=None):
+            (work / "src/a.c").write_bytes(b"a-work\n")
+            (work / "src/b.c").write_bytes(b"b-work\n")
+            (work / "src/new.c").write_bytes(b"new-work\n")
+            (work / "src/old.c").unlink()
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            res = o.handle(self.root, "run", ident)
+        self.assertEqual(res["status"], "review")
+        o.handle(self.root, "verify", ident, dict(
+            digest=res["changes"]["digest"], reason="host", unsandboxed=True,
+            report=dict(REPORT, build="skipped"),
+            checks=[dict(kind="tests", command="pytest -q", exit_code=0, summary="ok")]))
+        return ident, setup["plan"]
+
+    def test_defect_g_accept_tx_recovers_mid_transfer_crash(self):
+        ident, plan_rel = self._setup_multifile_review(stages_count=2)
+        run_dir = self.root / ws.STATE / "runs" / ident
+        marker = run_dir / "accept-tx.json"
+        plan_path = self.root / plan_rel
+        old_state = (run_dir / "state.json").read_bytes()
+        old_plan = plan_path.read_bytes()
+        real_transfer = ws.transfer
+
+        def crash_second(src, dest):
+            if dest == self.root / "src/b.c":
+                raise KeyboardInterrupt("mid-transfer crash")
+            real_transfer(src, dest)
+
+        with patch.object(ws, "transfer", side_effect=crash_second), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+
+        self.assertTrue(marker.is_file())
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"a-work\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-base\n")
+        self.assertEqual((run_dir / "state.json").read_bytes(), old_state)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+
+        # status observes without repairing; other mutations refuse while accept tx is pending.
+        status = self._cli("status", ident)
+        self.assertTrue(status.get("accept_pending"))
+        self.assertTrue(marker.is_file())
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-base\n")
+        self.assertEqual(self._cli("fix", ident, {"feedback": "nope"}, ok=False)["error"], "accept_pending")
+
+        receipt = self._cli("accept", ident)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertEqual(sorted(receipt["transferred_paths"]), ["src/a.c", "src/b.c", "src/new.c", "src/old.c"])
+        self.assertTrue(receipt["verify_report"])
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"a-work\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-work\n")
+        self.assertEqual((self.root / "src/new.c").read_bytes(), b"new-work\n")
+        self.assertFalse((self.root / "src/old.c").exists())
+        self.assertEqual(plan_path.read_bytes(), o.markdown(json.loads((run_dir / "state.json").read_bytes())))
+
+    def test_defect_g_accept_tx_recovers_after_transfer_before_state(self):
+        ident, plan_rel = self._setup_multifile_review(stages_count=2)
+        run_dir = self.root / ws.STATE / "runs" / ident
+        marker = run_dir / "accept-tx.json"
+        plan_path = self.root / plan_rel
+        state_path = run_dir / "state.json"
+        old_state = state_path.read_bytes()
+        old_plan = plan_path.read_bytes()
+        real_atomic = ws.atomic
+
+        def crash_state(path, content):
+            if path == state_path:
+                raise KeyboardInterrupt("crash before state.json")
+            real_atomic(path, content)
+
+        with patch.object(ws, "atomic", side_effect=crash_state), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+
+        self.assertTrue(marker.is_file())
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"a-work\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-work\n")
+        self.assertEqual((self.root / "src/new.c").read_bytes(), b"new-work\n")
+        self.assertFalse((self.root / "src/old.c").exists())
+        self.assertEqual(state_path.read_bytes(), old_state)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+
+        with patch.object(ws, "transfer", side_effect=AssertionError("must not rewrite already-transferred files")):
+            receipt = o.handle(self.root, "accept", ident)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertFalse(marker.exists())
+        self.assertEqual(plan_path.read_bytes(), o.markdown(json.loads(state_path.read_bytes())))
+
+    def test_defect_g_accept_tx_recovers_after_state_before_plan(self):
+        # Test final stage too so already_complete does not block recovery.
+        ident, plan_rel = self._setup_multifile_review(stages_count=2)
+        run_dir = self.root / ws.STATE / "runs" / ident
+        marker = run_dir / "accept-tx.json"
+        plan_path = self.root / plan_rel
+        state_path = run_dir / "state.json"
+        old_plan = plan_path.read_bytes()
+        real_atomic = ws.atomic
+
+        def crash_plan(path, content):
+            if path == plan_path:
+                raise KeyboardInterrupt("crash before plan")
+            real_atomic(path, content)
+
+        with patch.object(ws, "atomic", side_effect=crash_plan), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+
+        self.assertTrue(marker.is_file())
+        self.assertEqual(json.loads(state_path.read_bytes())["stage"], 1)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+        status = self._cli("status", ident)
+        self.assertTrue(status.get("accept_pending"))
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+        receipt = self._cli("accept", ident)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertFalse(marker.exists())
+        self.assertEqual(plan_path.read_bytes(), o.markdown(json.loads(state_path.read_bytes())))
+
+        # Final stage accept crash after state.json before plan.
+        with patch.object(p, "process", side_effect=self._edit_worker(b"stage2\n")):
+            o.handle(self.root, "run", ident)
+        old_plan2 = plan_path.read_bytes()
+        with patch.object(ws, "atomic", side_effect=crash_plan), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+        self.assertEqual(json.loads(state_path.read_bytes())["status"], "complete")
+        self.assertEqual(plan_path.read_bytes(), old_plan2)
+        receipt2 = self._cli("accept", ident)
+        self.assertEqual(receipt2["status"], "complete")
+        self.assertFalse(marker.exists())
+        self.assertEqual(plan_path.read_bytes(), o.markdown(json.loads(state_path.read_bytes())))
+        self.assertEqual(self._cli("accept", ident, ok=False)["error"], "already_complete")
+
+    def test_defect_g_accept_tx_stops_when_file_neither_base_nor_work(self):
+        ident, plan_rel = self._setup_multifile_review(stages_count=2)
+        run_dir = self.root / ws.STATE / "runs" / ident
+        marker = run_dir / "accept-tx.json"
+        plan_path = self.root / plan_rel
+        state_path = run_dir / "state.json"
+        old_state = state_path.read_bytes()
+        old_plan = plan_path.read_bytes()
+        real_transfer = ws.transfer
+
+        def crash_second(src, dest):
+            if dest == self.root / "src/b.c":
+                raise KeyboardInterrupt("crash")
+            real_transfer(src, dest)
+
+        with patch.object(ws, "transfer", side_effect=crash_second), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+
+        # Third unexpected value in already-transferred file reports conflicting_paths and both actions.
+        (self.root / "src/a.c").write_bytes(b"third-value\n")
+        with self.assertRaisesRegex(p.Failure, "project_changed") as exc:
+            o.handle(self.root, "accept", ident)
+        self.assertEqual(exc.exception.detail["conflicting_paths"], ["src/a.c"])
+        self.assertIn(f"accept {ident}", exc.exception.detail["hint"])
+        self.assertIn(f"accept {ident} --abort", exc.exception.detail["hint"])
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"third-value\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-base\n")
+        self.assertEqual(state_path.read_bytes(), old_state)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+        self.assertTrue(marker.is_file())
+
+        # accept_pending also lists conflicting_paths and hints both actions.
+        with self.assertRaisesRegex(p.Failure, "accept_pending") as pending_exc:
+            o.handle(self.root, "fix", ident, {"feedback": "nope"})
+        self.assertEqual(pending_exc.exception.detail["conflicting_paths"], ["src/a.c"])
+        self.assertIn(f"accept {ident}", pending_exc.exception.detail["hint"])
+        self.assertIn(f"accept {ident} --abort", pending_exc.exception.detail["hint"])
+
+        # Third unexpected value in not-yet-transferred file.
+        (self.root / "src/a.c").write_bytes(b"a-work\n")
+        (self.root / "src/b.c").write_bytes(b"other-value\n")
+        with self.assertRaisesRegex(p.Failure, "project_changed") as exc2:
+            o.handle(self.root, "accept", ident)
+        self.assertEqual(exc2.exception.detail["conflicting_paths"], ["src/b.c"])
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"other-value\n")
+        self.assertEqual(state_path.read_bytes(), old_state)
+        self.assertTrue(marker.is_file())
+
+        # Corrupted transaction journal.
+        (self.root / "src/b.c").write_bytes(b"b-base\n")
+        saved_tx = marker.read_bytes()
+        marker.write_bytes(b"{broken")
+        with self.assertRaisesRegex(p.Failure, "accept_transaction_changed"):
+            o.handle(self.root, "accept", ident)
+        marker.write_bytes(saved_tx)
+
+        # Restoring b.c lets recovery finish cleanly.
+        self.assertEqual(o.handle(self.root, "accept", ident)["status"], "ready")
+        self.assertFalse(marker.exists())
+
+        # Once state.json equals new_state, acceptance already committed: do NOT check or overwrite project files.
+        with patch.object(p, "process", side_effect=self._edit_worker(b"stage2-work\n")):
+            o.handle(self.root, "run", ident)
+        old_plan2 = plan_path.read_bytes()
+        real_atomic = ws.atomic
+
+        def crash_plan(path, content):
+            if path == plan_path:
+                raise KeyboardInterrupt("crash")
+            real_atomic(path, content)
+
+        with patch.object(ws, "atomic", side_effect=crash_plan), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+        self.file.write_bytes(b"stage2-third\n")
+        # abort is refused once state.json is already committed.
+        abort_err = self._cli("accept", ident, ok=False, extra_args=("--abort",))
+        self.assertEqual(abort_err["error"], "accept_already_committed")
+        self.assertTrue(marker.is_file())
+        # Tampered plan still stops recovery without overwriting.
+        plan_path.write_bytes(old_plan2 + b"edit")
+        with self.assertRaisesRegex(p.Failure, "plan_changed"):
+            o.handle(self.root, "accept", ident)
+        self.assertEqual(plan_path.read_bytes(), old_plan2 + b"edit")
+        self.assertTrue(marker.is_file())
+        # Restoring plan lets recovery finish, preserving the user's post-accept edit to src/main.c.
+        plan_path.write_bytes(old_plan2)
+        receipt = self._cli("accept", ident)
+        self.assertEqual(receipt["status"], "complete")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.file.read_bytes(), b"stage2-third\n")
+        self.assertEqual(plan_path.read_bytes(), o.markdown(json.loads(state_path.read_bytes())))
+
+    def test_defect_g_accept_abort_reverts_only_work_and_recovers_after_interruption(self):
+        dep = self.root / "shared.py"
+        dep.write_bytes(b"old-dep\n")
+        (self.root / "src/a.c").write_bytes(b"a-base\n")
+        (self.root / "src/b.c").write_bytes(b"b-base\n")
+        (self.root / "src/old.c").write_bytes(b"old-base\n")
+        stages = [dict(tasks=["edit files"], scope=["src/"], read_scope=["shared.py"]),
+                  dict(tasks=["next"], scope=["src/"])]
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work",
+            stages=stages))
+        ident = setup["id"]
+
+        def worker(args, prompt, work, env, timeout, stats=None):
+            (work / "src/a.c").write_bytes(b"a-work\n")
+            (work / "src/b.c").write_bytes(b"b-work\n")
+            (work / "src/new.c").write_bytes(b"new-work\n")
+            (work / "src/old.c").unlink()
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            res = o.handle(self.root, "run", ident)
+        o.handle(self.root, "verify", ident, dict(
+            digest=res["changes"]["digest"], reason="host", unsandboxed=True,
+            report=dict(REPORT, build="skipped"),
+            checks=[dict(kind="tests", command="pytest -q", exit_code=0, summary="ok")]))
+
+        # --abort outside an active transaction fails cleanly, and is rejected on other actions.
+        self.assertEqual(self._cli("accept", ident, ok=False, extra_args=("--abort",))["error"],
+                         "no_accept_transaction")
+        self.assertEqual(self._cli("status", ident, ok=False, extra_args=("--abort",))["error"],
+                         "invalid_flag")
+
+        run_dir = self.root / ws.STATE / "runs" / ident
+        marker = run_dir / "accept-tx.json"
+        plan_path = self.root / setup["plan"]
+        state_path = run_dir / "state.json"
+        old_state = state_path.read_bytes()
+        old_plan = plan_path.read_bytes()
+        real_transfer = ws.transfer
+
+        # Crash after src/a.c is transferred, before src/b.c (paths sorted: a.c, b.c, new.c, old.c).
+        def crash_on_b(src, dest):
+            if dest == self.root / "src/b.c":
+                raise KeyboardInterrupt("crash")
+            real_transfer(src, dest)
+
+        # First simulate crash on src/b.c, then mark src/new.c=work and src/old.c=absent as if transferred.
+        with patch.object(ws, "transfer", side_effect=crash_on_b), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+        (self.root / "src/new.c").write_bytes(b"new-work\n")
+        (self.root / "src/old.c").unlink()
+        # User edits src/a.c to a conflicting third value.
+        (self.root / "src/a.c").write_bytes(b"user-edit\n")
+
+        status = self._cli("status", ident)
+        self.assertTrue(status["accept_pending"])
+        self.assertEqual(status["accept_transaction"]["conflicting_paths"], ["src/a.c"])
+        self.assertIn(f"accept {ident}", status["accept_transaction"]["hint"])
+        self.assertIn(f"accept {ident} --abort", status["accept_transaction"]["hint"])
+
+        # Interrupt accept --abort while restoring src/old.c (after src/new.c was removed).
+        def crash_restore_old(src, dest):
+            if dest == self.root / "src/old.c":
+                raise KeyboardInterrupt("abort interrupted")
+            real_transfer(src, dest)
+
+        with patch.object(ws, "transfer", side_effect=crash_restore_old), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident, abort_accept=True)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(json.loads(marker.read_bytes()).get("aborting"))
+        self.assertFalse((self.root / "src/new.c").exists())
+        self.assertFalse((self.root / "src/old.c").exists())
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"user-edit\n")
+
+        # Regular accept is refused once abort has started.
+        acc_err = self._cli("accept", ident, ok=False)
+        self.assertEqual(acc_err["error"], "accept_pending")
+        self.assertIn(f"accept {ident} --abort", acc_err["detail"]["hint"])
+
+        # Repeating accept --abort completes rollback and keeps conflicting user edit untouched.
+        aborted = self._cli("accept", ident, extra_args=("--abort",))
+        self.assertTrue(aborted["aborted"])
+        self.assertEqual(aborted["status"], "review")
+        self.assertEqual(aborted["reverted_paths"], ["src/old.c"])
+        self.assertEqual(aborted["conflicting_paths"], ["src/a.c"])
+        self.assertEqual(sorted(aborted["already_base_paths"]), ["src/b.c", "src/new.c"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(state_path.read_bytes(), old_state)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"user-edit\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-base\n")
+        self.assertEqual((self.root / "src/old.c").read_bytes(), b"old-base\n")
+        self.assertFalse((self.root / "src/new.c").exists())
+
+        # After abort, refresh-base and repeated accept both work cleanly once conflict is resolved.
+        (self.root / "src/a.c").write_bytes(b"a-base\n")
+        dep.write_bytes(b"new-dep\n")
+        refreshed = self._cli("refresh-base", ident, dict(
+            digest=res["changes"]["digest"], paths=["shared.py"], reason="dep after abort"))
+        self.assertEqual(refreshed["status"], "review")
+        receipt = self._cli("accept", ident)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertEqual((self.root / "src/a.c").read_bytes(), b"a-work\n")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-work\n")
+        self.assertEqual((self.root / "src/new.c").read_bytes(), b"new-work\n")
+        self.assertFalse((self.root / "src/old.c").exists())
+        self.assertEqual(dep.read_bytes(), b"new-dep\n")
+
+    def test_defect_g_accept_tx_native_and_single_stage(self):
+        # Single-stage OpenRouter mid-transfer crash + recovery.
+        (self.root / "src/a.c").write_bytes(b"a-base\n")
+        (self.root / "src/b.c").write_bytes(b"b-base\n")
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work", scope=["src/"]))
+        ident = setup["id"]
+
+        def worker(args, prompt, work, env, timeout, stats=None):
+            (work / "src/a.c").write_bytes(b"a-work\n")
+            (work / "src/b.c").write_bytes(b"b-work\n")
+            return 0, events(REPORT), b""
+
+        with patch.object(p, "process", side_effect=worker):
+            o.handle(self.root, "run", ident)
+        real_transfer = ws.transfer
+
+        def crash_b(src, dest):
+            if dest == self.root / "src/b.c":
+                raise KeyboardInterrupt("crash")
+            real_transfer(src, dest)
+
+        with patch.object(ws, "transfer", side_effect=crash_b), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", ident)
+        self.assertEqual(o.handle(self.root, "accept", ident)["status"], "complete")
+        self.assertEqual((self.root / "src/b.c").read_bytes(), b"b-work\n")
+
+        # Multi-stage native crash after state.json before plan.
+        native = o.handle(self.root, "init", "", dict(
+            command="$orchestrator sol -- work",
+            stages=[dict(tasks=["s1"], scope=["src/"]), dict(tasks=["s2"], scope=["src/"])]))
+        nid = native["id"]
+        o.handle(self.root, "run", nid)
+        o.handle(self.root, "report", nid, dict(report=REPORT))
+        plan_path = self.root / native["plan"]
+        old_plan = plan_path.read_bytes()
+        real_atomic = ws.atomic
+
+        def crash_plan(path, content):
+            if path == plan_path:
+                raise KeyboardInterrupt("crash")
+            real_atomic(path, content)
+
+        with patch.object(ws, "atomic", side_effect=crash_plan), self.assertRaises(KeyboardInterrupt):
+            o.handle(self.root, "accept", nid)
+        self.assertEqual(plan_path.read_bytes(), old_plan)
+        self.assertEqual(self._cli("accept", nid)["status"], "ready")
+        self.assertEqual(plan_path.read_bytes(), o.markdown(
+            json.loads((self.root / ws.STATE / "runs" / nid / "state.json").read_bytes())))
+
+    def test_defect_h_lock_owner_in_state_dir_and_lock_dir_empty(self):
+        lock_dir = self.root / (ws.STATE + ".lock")
+        owner_file = self.root / ws.STATE / "lock.json"
+        with ws.lock(self.root):
+            self.assertTrue(lock_dir.is_dir())
+            # Lock directory must remain empty so installers can remove it via rmdir.
+            self.assertEqual(list(lock_dir.iterdir()), [])
+            self.assertTrue(owner_file.is_file())
+            owner = json.loads(owner_file.read_bytes())
+            self.assertEqual(owner["pid"], os.getpid())
+            self.assertIn("T", owner["started_at"])
+            with self.assertRaisesRegex(p.Failure, "project_busy") as exc:
+                with ws.lock(self.root):
+                    pass
+            self.assertEqual(exc.exception.detail["pid"], os.getpid())
+            self.assertEqual(exc.exception.detail["started_at"], owner["started_at"])
+        self.assertFalse(lock_dir.exists())
+        self.assertFalse(owner_file.exists())
+
+    def test_defect_h_stale_lock_not_auto_removed_and_project_busy_reports_owner(self):
+        setup = o.handle(self.root, "init", "", dict(
+            command=f"$orchestrator provider=openrouter model={MODEL} -- work", scope=["src/"]))
+        ident = setup["id"]
+        # Spawn a short-lived process and wait for exit to get a guaranteed dead PID.
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", "pass"])
+        dead_pid = child.pid
+        child.wait(timeout=10)
+        lock_dir = self.root / (ws.STATE + ".lock")
+        owner_file = self.root / ws.STATE / "lock.json"
+        lock_dir.mkdir()
+        started = "2026-12-23T08:00:00+00:00"
+        owner_file.write_text(json.dumps(dict(pid=dead_pid, started_at=started)), encoding="utf-8")
+
+        out = self._cli("run", ident, ok=False)
+        self.assertEqual(out["error"], "project_busy")
+        self.assertEqual(out["detail"]["pid"], dead_pid)
+        self.assertEqual(out["detail"]["started_at"], started)
+        # Lock must NOT be auto-removed even if PID appears dead.
+        self.assertTrue(lock_dir.is_dir())
+        self.assertTrue(owner_file.is_file())
+        # Continuing resume path must also expose owner metadata without removing the lock.
+        out_resume = self._cli("resume", ok=False)
+        self.assertEqual(out_resume["error"], "project_busy")
+        self.assertEqual(out_resume["detail"]["pid"], dead_pid)
+        self.assertTrue(lock_dir.is_dir())
+        # Installer-style rmdir works because lock directory is empty.
+        lock_dir.rmdir()
+        self.assertFalse(lock_dir.exists())
+
+        # Missing or corrupted lock.json still fails closed with project_busy.
+        lock_dir.mkdir()
+        owner_file.unlink()
+        self.assertEqual(self._cli("run", ident, ok=False)["error"], "project_busy")
+        self.assertTrue(lock_dir.is_dir())
+        owner_file.write_bytes(b"{not-json")
+        self.assertEqual(self._cli("run", ident, ok=False)["error"], "project_busy")
+        self.assertTrue(lock_dir.is_dir())
+        lock_dir.rmdir()
+        owner_file.unlink()
+
+
 class CatalogNetwork(unittest.TestCase):
     def test_endpoint_check(self):
         model = "z-ai/glm-5.3-flash"

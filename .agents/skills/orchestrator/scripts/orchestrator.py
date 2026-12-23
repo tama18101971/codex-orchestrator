@@ -1,6 +1,7 @@
 """Local orchestration state. Run with python -I -B orchestrator.py ACTION ..."""
 import argparse
 from contextlib import nullcontext
+import copy
 from decimal import Decimal
 import hashlib
 import logging
@@ -325,6 +326,358 @@ def recover_plan(root, run, state, raw_state, *, readonly):
     if not readonly:
         marker.unlink()
     return True
+
+
+ACCEPT_TX = "accept-tx.json"
+
+
+def _valid_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+
+
+def _valid_fp(value):
+    return value is None or (isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}:[0-9]+", value)))
+
+
+def _build_accepted_state(state):
+    index = state["stage"]
+    updated = copy.deepcopy(state)
+    updated.pop("host_log", None)
+    for key in ("host_checks", "preflight", "interim_report", "sandbox_probe"):
+        updated.pop(key, None)
+    updated.pop("interruption", None)
+    updated.pop("interruption_detail", None)
+    updated["history"].append(dict(stage=index + 1, corrections=updated["corrections"],
+                                   report=updated.pop("report"), changes=updated.pop("changes", None),
+                                   **snapshot_info(updated)))
+    updated.pop("work_snapshot", None)
+    updated.pop("snapshot_warning", None)
+    if "executor_report" in updated:
+        updated["history"][-1]["executor_report"] = updated.pop("executor_report")
+    if "findings" in updated:
+        updated["history"][-1].update(findings=updated.pop("findings"), fix_done=updated.pop("fix_done"))
+    updated.update(stage=index + 1, status="complete" if index + 1 == len(updated["stages"]) else "ready",
+                   done=[], corrections=0, feedback="", stage_attempt=0)
+    return updated
+
+
+def _accept_receipt(status, tx):
+    if tx["native"]:
+        return {"status": status}
+    return {"status": status, "verify_report": tx["verify_report"], "transferred_paths": list(tx["paths"])}
+
+
+def _load_accept_tx(run, marker):
+    try:
+        tx = json.loads(marker.read_bytes())
+        expected = {"version", "id", "stage", "work_name", "native", "old_state", "new_state",
+                    "old_plan", "new_plan", "paths", "files", "verify_report", "stage_status"}
+        if (not isinstance(tx, dict) or set(tx) - {"aborting"} != expected
+                or type(tx.get("aborting", False)) is not bool
+                or tx["version"] != 1 or tx["id"] != run.name
+                or type(tx["stage"]) is not int or tx["stage"] < 0
+                or type(tx["native"]) is not bool
+                or not (tx["work_name"] == "work" or (isinstance(tx["work_name"], str)
+                        and re.fullmatch(r"candidate-[1-9][0-9]*", tx["work_name"])))
+                or not _valid_sha(tx["old_state"]) or not _valid_sha(tx["new_state"])
+                or not ((tx["old_plan"] is None and tx["new_plan"] is None)
+                        or (_valid_sha(tx["old_plan"]) and _valid_sha(tx["new_plan"])))
+                or not isinstance(tx["paths"], list)
+                or any(not isinstance(name, str) or not name for name in tx["paths"])
+                or len(set(tx["paths"])) != len(tx["paths"])
+                or not isinstance(tx["files"], dict)
+                or set(tx["files"]) != set(tx["paths"])
+                or any(not isinstance(entry, dict) or set(entry) != {"base", "work"}
+                       or not _valid_fp(entry["base"]) or not _valid_fp(entry["work"])
+                       for entry in tx["files"].values())
+                or not (tx["verify_report"] is None
+                        or (isinstance(tx["verify_report"], str) and bool(tx["verify_report"])))
+                or tx["stage_status"] not in ("ready", "complete")):
+            raise ValueError
+        if tx["native"] and (tx["paths"] or tx["verify_report"] is not None):
+            raise ValueError
+    except (OSError, ValueError, TypeError):
+        raise Failure("accept_transaction_changed") from None
+    return tx
+
+
+def _conflicting_accept_paths(root, tx):
+    conflicts = []
+    for name in tx["paths"]:
+        try:
+            cur = ws.fingerprint(ws.child(root, name))
+        except Failure:
+            conflicts.append(name)
+            continue
+        entry = tx["files"][name]
+        if cur not in (entry["base"], entry["work"]):
+            conflicts.append(name)
+    return conflicts
+
+
+def _accept_conflict_hint(run_id):
+    return (f"Resolve conflicts and run 'accept {run_id}' to finish acceptance, "
+            f"or (only with user confirmation) run 'accept {run_id} --abort' to revert files still equal to work back to base.")
+
+
+def _accept_tx_detail(run, root, raw_state, tx):
+    state_sha = _sha(raw_state)
+    if tx.get("aborting"):
+        conflicts = _conflicting_accept_paths(root, tx) if state_sha == tx["old_state"] else []
+        return dict(
+            aborting=True,
+            conflicting_paths=conflicts,
+            hint=f"Accept rollback is in progress. Run 'accept {run.name} --abort' to finish rollback.",
+        )
+    if state_sha == tx["new_state"]:
+        return dict(
+            conflicting_paths=[],
+            hint=f"Acceptance is already recorded in state.json. Run 'accept {run.name}' to finish updating the plan.",
+        )
+    conflicts = _conflicting_accept_paths(root, tx) if state_sha == tx["old_state"] else []
+    return dict(conflicting_paths=conflicts, hint=_accept_conflict_hint(run.name))
+
+
+def _verify_accept_files(run, root, folder, stage, tx):
+    base, work = ws.child(folder, "base"), ws.child(folder, tx["work_name"])
+    conflicts = []
+    for name in tx["paths"]:
+        base_fp, work_fp = tx["files"][name]["base"], tx["files"][name]["work"]
+        if (ws.fingerprint(ws.child(base, name)) != base_fp
+                or ws.fingerprint(ws.child(work, name)) != work_fp):
+            raise Failure("review_changed")
+        cur = ws.fingerprint(ws.child(root, name))
+        if cur not in (base_fp, work_fp):
+            conflicts.append(name)
+    if conflicts:
+        raise Failure("project_changed", dict(conflicting_paths=conflicts, hint=_accept_conflict_hint(run.name)))
+    if not tx["native"]:
+        skip = set(tx["paths"])
+        base_idx = ws.index(base)
+        proj_idx = ws.project_index(root, included(stage))
+        if ({k: v for k, v in base_idx.items() if k not in skip}
+                != {k: v for k, v in proj_idx.items() if k not in skip}):
+            raise Failure("project_changed")
+
+
+def abort_accept_tx(root, run, state, raw_state):
+    """Roll back an interrupted accept: restore only files still equal to work, never overwrite foreign edits."""
+    marker = ws.child(run, ACCEPT_TX)
+    tx = _load_accept_tx(run, marker)
+    state_sha = _sha(raw_state)
+    if state_sha == tx["new_state"]:
+        raise Failure("accept_already_committed",
+                      f"Acceptance is already recorded in state.json. Run 'accept {run.name}' to finish updating the plan.")
+    if state_sha != tx["old_state"]:
+        raise Failure("state_changed")
+    index = state["stage"]
+    if tx["stage"] != index or tx["native"] != (state["provider"] == "openai"):
+        raise Failure("state_changed")
+    if tx["new_plan"] is not None:
+        if len(state["stages"]) <= 1 or _sha(markdown(state)) != tx["old_plan"]:
+            raise Failure("state_changed")
+        if _sha(ws.child(root, plan_name(state)).read_bytes()) != tx["old_plan"]:
+            raise Failure("plan_changed")
+    folder = ws.child(run, str(index + 1))
+    base = ws.child(folder, "base") if not tx["native"] else None
+    to_revert = []
+    already_base = []
+    conflicts = []
+    for name in tx["paths"]:
+        base_fp, work_fp = tx["files"][name]["base"], tx["files"][name]["work"]
+        try:
+            cur = ws.fingerprint(ws.child(root, name))
+        except Failure:
+            conflicts.append(name)
+            continue
+        if cur == base_fp:
+            already_base.append(name)
+        elif cur == work_fp:
+            if ws.fingerprint(ws.child(base, name)) != base_fp:
+                raise Failure("review_changed", name)
+            to_revert.append(name)
+        else:
+            conflicts.append(name)
+    if not tx.get("aborting"):
+        tx["aborting"] = True
+        ws.save(marker, tx)
+    reverted = []
+    for name in to_revert:
+        dest = ws.child(root, name)
+        cur = ws.fingerprint(dest)
+        base_fp, work_fp = tx["files"][name]["base"], tx["files"][name]["work"]
+        if cur == base_fp:
+            already_base.append(name)
+            continue
+        if cur != work_fp:
+            conflicts.append(name)
+            continue
+        ws.transfer(ws.child(base, name), dest)
+        reverted.append(name)
+    marker.unlink()
+    return dict(status=state["status"], aborted=True, reverted_paths=reverted,
+                already_base_paths=already_base, conflicting_paths=conflicts)
+
+
+def recover_accept(root, run, state, raw_state):
+    """Complete an interrupted accept transaction without overwriting conflicting project edits."""
+    marker = ws.child(run, ACCEPT_TX)
+    tx = _load_accept_tx(run, marker)
+    if tx.get("aborting"):
+        raise Failure("accept_pending", _accept_tx_detail(run, root, raw_state, tx))
+    state_path = ws.child(run, "state.json")
+    state_sha = _sha(raw_state)
+    plan_path = ws.child(root, plan_name(state)) if tx["new_plan"] is not None else None
+    if state_sha == tx["old_state"]:
+        index = state["stage"]
+        if tx["stage"] != index or tx["native"] != (state["provider"] == "openai"):
+            raise Failure("state_changed")
+        stage = state["stages"][index]
+        scope = [] if state["readonly"] else stage["scope"]
+        folder = ws.child(run, str(index + 1))
+        if not tx["native"]:
+            if (tx["work_name"] != work_name(state)
+                    or tx["paths"] != state["changes"]["paths"]
+                    or tx["verify_report"] != state["report"].get("verify_report")):
+                raise Failure("state_changed")
+            if tx["verify_report"]:
+                try:
+                    saved = json.loads(ws.child(root, tx["verify_report"]).read_bytes())
+                except (ValueError, OSError):
+                    raise Failure("verification_changed") from None
+                if saved != verification_snapshot(state, state["report"]):
+                    raise Failure("verification_changed")
+            if ws.matches_reviewed(folder, scope, state["changes"], tx["work_name"], project_root=root) is None:
+                raise Failure("review_changed")
+        updated = _build_accepted_state(state)
+        new_state = json.dumps(updated, ensure_ascii=False, indent=2).encode()
+        if _sha(new_state) != tx["new_state"] or updated["status"] != tx["stage_status"]:
+            raise Failure("state_changed")
+        new_plan = None
+        if plan_path is not None:
+            if (len(state["stages"]) <= 1 or _sha(markdown(state)) != tx["old_plan"]
+                    or _sha(markdown(updated)) != tx["new_plan"]):
+                raise Failure("state_changed")
+            new_plan = markdown(updated)
+            if _sha(plan_path.read_bytes()) != tx["old_plan"]:
+                raise Failure("plan_changed")
+        _verify_accept_files(run, root, folder, stage, tx)
+        if not tx["native"]:
+            work = ws.child(folder, tx["work_name"])
+            for name in tx["paths"]:
+                dest = ws.child(root, name)
+                cur = ws.fingerprint(dest)
+                if cur == tx["files"][name]["work"]:
+                    continue
+                if cur != tx["files"][name]["base"]:
+                    raise Failure("project_changed", dict(
+                        conflicting_paths=_conflicting_accept_paths(root, tx),
+                        hint=_accept_conflict_hint(run.name)))
+                ws.transfer(ws.child(work, name), dest)
+        if state_path.read_bytes() != raw_state:
+            raise Failure("state_changed")
+        ws.atomic(state_path, new_state)
+        if plan_path is not None:
+            if _sha(plan_path.read_bytes()) != tx["old_plan"]:
+                raise Failure("plan_changed")
+            ws.atomic(plan_path, new_plan)
+        marker.unlink()
+        return _accept_receipt(updated["status"], tx)
+    if state_sha == tx["new_state"]:
+        if (tx["stage"] + 1 != state["stage"] or tx["stage_status"] != state["status"]
+                or tx["native"] != (state["provider"] == "openai")):
+            raise Failure("state_changed")
+        # Acceptance already committed in state.json: never inspect or overwrite project files.
+        if plan_path is not None:
+            if len(state["stages"]) <= 1 or _sha(markdown(state)) != tx["new_plan"]:
+                raise Failure("state_changed")
+            actual = _sha(plan_path.read_bytes())
+            if actual not in (tx["old_plan"], tx["new_plan"]):
+                raise Failure("plan_changed")
+            if actual != tx["new_plan"]:
+                ws.atomic(plan_path, markdown(state))
+        marker.unlink()
+        return _accept_receipt(state["status"], tx)
+    raise Failure("state_changed")
+
+
+def accept_stage(root, run, folder, state):
+    index = state["stage"]
+    phase = state["status"]
+    stage = state["stages"][index]
+    native = state["provider"] == "openai"
+    scope = [] if state["readonly"] else stage["scope"]
+    if phase == "awaiting_verify":
+        raise Failure("verify_required", pending(state))
+    if phase != "review":
+        raise Failure("review_required")
+    if pending(state):
+        raise Failure("verify_required", pending(state))
+    if (state["readonly"] and state["report"].get("status") == "interrupted"
+            and "local_verification" not in state["report"]):
+        raise Failure("verify_required")
+    state_path = ws.child(run, "state.json")
+    raw_state = state_path.read_bytes()
+    if json.loads(raw_state) != state:
+        raise Failure("state_changed")
+    marker = ws.child(run, ACCEPT_TX)
+    if marker.exists():
+        raise Failure("accept_pending")
+    wname = work_name(state) if not native else "work"
+    paths = []
+    files = {}
+    verify_report = None
+    if not native:
+        verify_report = state["report"].get("verify_report")
+        if verify_report:
+            try:
+                saved = json.loads(ws.child(root, verify_report).read_bytes())
+            except (ValueError, OSError):
+                raise Failure("verification_changed") from None
+            if saved != verification_snapshot(state, state["report"]):
+                raise Failure("verification_changed")
+        if ws.matches_reviewed(folder, scope, state["changes"], wname, project_root=root) is None:
+            raise Failure("review_changed")
+        paths = list(state["changes"]["paths"])
+        base, work = ws.child(folder, "base"), ws.child(folder, wname)
+        ws.verify_base(root, base, included(stage))
+        for name in paths:
+            base_fp = ws.fingerprint(ws.child(base, name))
+            work_fp = ws.fingerprint(ws.child(work, name))
+            if ws.fingerprint(ws.child(root, name)) != base_fp:
+                raise Failure("project_changed", name)
+            files[name] = dict(base=base_fp, work=work_fp)
+    updated = _build_accepted_state(state)
+    new_state = json.dumps(updated, ensure_ascii=False, indent=2).encode()
+    plan_path = ws.child(root, plan_name(state)) if len(state["stages"]) > 1 else None
+    old_plan = new_plan = None
+    old_plan_sha = new_plan_sha = None
+    if plan_path is not None:
+        old_plan, new_plan = markdown(state), markdown(updated)
+        if plan_path.read_bytes() != old_plan:
+            raise Failure("plan_changed")
+        old_plan_sha, new_plan_sha = _sha(old_plan), _sha(new_plan)
+    tx = dict(version=1, id=run.name, stage=index, work_name=wname, native=native,
+              old_state=_sha(raw_state), new_state=_sha(new_state),
+              old_plan=old_plan_sha, new_plan=new_plan_sha,
+              paths=paths, files=files, verify_report=verify_report, stage_status=updated["status"])
+    ws.save(marker, tx)
+    if not native:
+        work = ws.child(folder, wname)
+        for name in paths:
+            dest = ws.child(root, name)
+            if ws.fingerprint(dest) != files[name]["base"]:
+                raise Failure("project_changed", name)
+            ws.transfer(ws.child(work, name), dest)
+    if state_path.read_bytes() != raw_state:
+        raise Failure("state_changed")
+    ws.atomic(state_path, new_state)
+    if plan_path is not None:
+        if plan_path.read_bytes() != old_plan:
+            raise Failure("plan_changed")
+        ws.atomic(plan_path, new_plan)
+    marker.unlink()
+    return _accept_receipt(updated["status"], tx)
 
 
 def update_plan(root, run, state, updated):
@@ -967,7 +1320,7 @@ def stage_base_refreshes(state):
 
 
 def refresh_base(root, run, folder, state, data):
-    if state["provider"] != "openrouter" or state["status"] != "awaiting_verify":
+    if state["provider"] != "openrouter" or state["status"] not in ("awaiting_verify", "review"):
         raise Failure("invalid_phase", state["status"])
     if not isinstance(data, dict) or set(data) != {"digest", "paths", "reason"}:
         raise Failure("invalid_base_refresh")
@@ -996,11 +1349,33 @@ def refresh_base(root, run, folder, state, data):
             updated.pop("host_log")
             archived = dict(log, stage=entry["stage"], attempt=entry["attempt"])
             updated["past_host_logs"] = state.get("past_host_logs", []) + [archived]
-        # This operation leaves the rendered plan unchanged.
-        path = ws.child(run, "state.json")
-        if json.loads(path.read_bytes()) != state:
-            raise Failure("state_changed")
-        ws.save(path, updated)
+        report = state.get("report")
+        if state["status"] == "review":
+            if (isinstance(report, dict) and ("local_verification" in report or "verify_report" in report)) or (
+                    "executor_report" in state):
+                updated["previous_reviews"] = state.get("previous_reviews", []) + [dict(
+                    stage=entry["stage"], attempt=entry["attempt"], changes=reviewed,
+                    report=report, executor_report=state.get("executor_report"))]
+            if "executor_report" in state:
+                updated["report"] = dict(state["executor_report"])
+                updated.pop("executor_report", None)
+                updated["done"] = list(updated["report"]["done"])
+            elif isinstance(report, dict):
+                updated["report"] = {k: v for k, v in report.items()
+                                     if k not in ("local_verification", "verify_report")}
+            if requirements(state):
+                updated["status"] = "awaiting_verify"
+        elif isinstance(report, dict) and ("local_verification" in report or "verify_report" in report):
+            updated["report"] = {k: v for k, v in report.items()
+                                 if k not in ("local_verification", "verify_report")}
+        if updated["status"] != state["status"]:
+            update_plan(root, run, state, updated)
+        else:
+            # This operation leaves the rendered plan unchanged.
+            path = ws.child(run, "state.json")
+            if json.loads(path.read_bytes()) != state:
+                raise Failure("state_changed")
+            ws.save(path, updated)
     return dict(status=updated["status"], changes=refreshed, pending_verify=pending(updated), base_refresh=entry)
 
 
@@ -1455,46 +1830,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
             raise Failure("use_project_git_diff")
         return {"diff": ws.diff(folder, review_work(folder, state), project_root=root).decode("utf-8", "replace")}
     if action == "accept":
-        if phase == "awaiting_verify":
-            raise Failure("verify_required", pending(state))
-        if phase != "review":
-            raise Failure("review_required")
-        if pending(state):
-            raise Failure("verify_required", pending(state))
-        if (state["readonly"] and state["report"].get("status") == "interrupted"
-                and "local_verification" not in state["report"]):
-            raise Failure("verify_required")
-        receipt = {}
-        if not native:
-            path = state["report"].get("verify_report")
-            if path:
-                try:
-                    saved = json.loads(ws.child(root, path).read_bytes())
-                except (ValueError, OSError):
-                    raise Failure("verification_changed") from None
-                if saved != verification_snapshot(state, state["report"]):
-                    raise Failure("verification_changed")
-            receipt = dict(verify_report=path, transferred_paths=state["changes"]["paths"])
-        state.pop("host_log", None)
-        for key in ("host_checks", "preflight", "interim_report", "sandbox_probe"):
-            state.pop(key, None)
-        if not native:
-            ws.apply(root, folder, scope, state["changes"], included(stage), work_name(state))
-        state.pop("interruption", None)
-        state.pop("interruption_detail", None)
-        state["history"].append(dict(stage=index + 1, corrections=state["corrections"],
-                                     report=state.pop("report"), changes=state.pop("changes", None),
-                                     **snapshot_info(state)))
-        state.pop("work_snapshot", None)
-        state.pop("snapshot_warning", None)
-        if "executor_report" in state:
-            state["history"][-1]["executor_report"] = state.pop("executor_report")
-        if "findings" in state:
-            state["history"][-1].update(findings=state.pop("findings"), fix_done=state.pop("fix_done"))
-        state.update(stage=index + 1, status="complete" if index+1 == len(state["stages"]) else "ready",
-                     done=[], corrections=0, feedback="", stage_attempt=0)
-        persist(root, run, state)
-        return {"status": state["status"], **receipt}
+        return accept_stage(root, run, folder, state)
     if action == "fix":
         if phase not in ("review", "blocked", "interrupted", "awaiting_verify"):
             raise Failure("invalid_phase", phase)
@@ -1803,7 +2139,8 @@ def _import_bundle(root, state, route, content):
     return dict(result, plan_bundle=source)
 
 
-def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=(), run_check=False):
+def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, tools=(), run_check=False,
+           abort_accept=False):
     if action in ("bundle-preview", "bundle-import"):
         if name:
             raise Failure("invalid_bundle_request")
@@ -1835,7 +2172,7 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
         status = handle(root, "status", name)
         if status["status"] == "running":
             return status
-        raise Failure("project_busy")
+        raise Failure("project_busy", ws.lock_owner(root) or "")
     with nullcontext() if action == "status" else ws.lock(root):
         if discover and continuing:
             rows = local_runs(root)
@@ -1862,15 +2199,30 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
         if state["id"] != run.name:
             raise Failure("invalid_run_id")
         running = state["status"] == "running"
+        accept_marker = ws.child(run, ACCEPT_TX)
+        accept_pending = False
+        accept_tx_info = None
+        if accept_marker.exists():
+            if action == "accept":
+                if abort_accept:
+                    return abort_accept_tx(root, run, state, raw_state)
+                return recover_accept(root, run, state, raw_state)
+            tx = _load_accept_tx(run, accept_marker)
+            accept_tx_info = _accept_tx_detail(run, root, raw_state, tx)
+            if action != "status":
+                raise Failure("accept_pending", accept_tx_info)
+            accept_pending = True
+        elif abort_accept:
+            raise Failure("no_accept_transaction")
         if len(state["stages"]) > 1 or ws.child(run, "plan-update.json").exists():
             recorded = recover_plan(root, run, state, raw_state, readonly=action == "status")
-            if not recorded and not (running and action == "status") and (
+            if not recorded and not accept_pending and not (running and action == "status") and (
                     ws.child(root, plan_name(state)).read_bytes() != markdown(state)):
                 raise Failure("plan_changed")
         if running:
             if process_alive(state.get("controller_pid")) and (root / (ws.STATE + ".lock")).is_dir():
                 if action != "status":
-                    raise Failure("project_busy")
+                    raise Failure("project_busy", ws.lock_owner(root) or "")
             else:
                 state.update(status="interrupted", interruption="controller_exited")
                 state.pop("controller_pid", None)
@@ -1887,6 +2239,9 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
             result = {k: state.get(k) for k in ("id", "provider", "model", "endpoint", "effort", "stage", "status",
                       "done", "iterations", "corrections", "report", "changes", "interruption", "interruption_detail")}
             result.update(run_summary(state), skill_version=SKILL_VERSION)
+            if accept_pending:
+                result["accept_pending"] = True
+                result["accept_transaction"] = accept_tx_info
             if "plan_bundle" in state:
                 result["plan_bundle"] = state["plan_bundle"]
             if "budget" in state:
@@ -1941,6 +2296,7 @@ def main():
     parser.add_argument("--quiet-progress", action="store_true", help="write progress only to progress.json")
     parser.add_argument("--independent", action="store_true", help="review a blocked stage using a report on stdin")
     parser.add_argument("--run", action="store_true", help="execute an approved host_commands check inside codex sandbox")
+    parser.add_argument("--abort", action="store_true", help="roll back an interrupted accept transaction to base where files still match work")
     parser.add_argument("--tool-dir", action="append", default=[], type=Path)
     args = parser.parse_args()
     secret = os.environ.get(KEY, "")
@@ -1955,6 +2311,8 @@ def main():
             raise Failure("review_required")
         if args.run and args.action != "host-check":
             raise Failure("invalid_flag", "--run")
+        if args.abort and args.action != "accept":
+            raise Failure("invalid_flag", "--abort")
         if args.independent or args.action in (
                 "bundle-preview", "bundle-import", "init", "report", "parse", "check", "resume", "fix", "plan-checks", "refresh-base", "host-check",
                 "verify", "record", "experiment"):
@@ -1971,7 +2329,8 @@ def main():
             raise Failure("invalid_tool_dir")
         if not args.quiet_progress:
             logging.basicConfig(format="%(message)s", level=logging.INFO)
-        result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools, run_check=args.run)
+        result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools,
+                        run_check=args.run, abort_accept=args.abort)
         output = json.dumps(result, ensure_ascii=False)
         if secret and secret in output:
             raise Failure("secret_in_result")

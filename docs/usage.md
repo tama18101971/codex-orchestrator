@@ -114,6 +114,7 @@ python -I -B $script status 0123456789abcdef
 | `--quiet-progress` | Suppresses periodic OpenRouter progress messages on stderr. Progress still goes to `progress.json` and stdout still returns the final JSON. |
 | `--tool-dir <directory>` | Repeat this flag to grant the OpenRouter executor access to installed tools. The path must be an existing directory, not the home directory, project root or drive root. Use your shell's quoting for paths with spaces. |
 | `--independent` | Used only with `review` for independent review of a blocked OpenRouter stage. Requires a report on stdin. |
+| `--abort` | Used only with `accept` to roll back an interrupted `accept-tx.json` transaction. Run only on explicit user request. |
 | `--version`, `--help` | Show the installed script version and interface help, respectively. |
 
 ```powershell
@@ -299,12 +300,20 @@ For a single run, `finish` can include just the counts you know: `passed`, `fail
 
 ### Refreshing the base before verification
 
-If a dependency of an OpenRouter stage in `awaiting_verify` was fixed separately in the main project, call `refresh-base ID` and pass JSON on stdin:
+If a dependency of an OpenRouter stage in `awaiting_verify` or `review` was fixed separately in the main project, call `refresh-base ID` and pass JSON on stdin:
 
 ```json
 {"digest":"<previous changes.digest from status>","paths":["src/gui/jobs.py","tests/gui/test_gui_jobs.py"],"reason":"Separate fix for the Qt worker lifetime"}
 ```
 
-The command copies the specified project paths into the current stage's `base` and `work` and records a new digest. Call it before manually editing the snapshots. The `paths` list must exactly match changes to the files included in the copy relative to the old base. Modified, added and deleted files are supported. Refresh is rejected if the executor has already changed a listed file. The executor must have finished, with no host check active.
+The command copies the specified project paths into the current stage's `base` and `work` and records a new digest. Call it before manually editing the snapshots. The `paths` list must exactly match changes to the files included in the copy relative to the old base. Modified, added and deleted files are supported. Refresh is rejected if the executor has already changed a listed file (`base_refresh_overlap`). Git-ignored artifacts do not cause `review_changed`. The executor must have finished, with no host check active.
 
-The attempt number and correction limit are preserved. Check results for the old digest are archived; `status.base_refreshes` and the next `verify` report record the refresh. Rerun required checks on the new snapshot. After `verify` and `accept`, only executor changes still present in the stage diff are transferred to the main project.
+The attempt number and correction limit are preserved. Prior `host_log`, `local_verification`, and `verify_report` become invalid and are archived (`past_host_logs` and, for `review`, `previous_reviews`); when called in `review` on a stage with required checks, the stage returns to `awaiting_verify` (updating the Markdown plan for multi-stage runs), whereas on a stage without required checks it stays in `review`. `status.base_refreshes` and the next `verify` report record the refresh. Rerun required checks on the new snapshot. After `verify` and `accept`, only executor changes still present in the stage diff are transferred to the main project.
+
+### Recovering or aborting an interrupted `accept`
+
+`accept ID` records an `accept-tx.json` transaction journal before transferring files, writing `state.json`, or updating the Markdown plan. If `accept` is interrupted, `status ID` observes without repairing and reports `accept_pending: true` with `accept_transaction` (`conflicting_paths` and `hint`); other mutating actions fail with `accept_pending` containing the same details.
+
+- Repeat `accept ID` to finish the acceptance. If `state.json` already equals `new_state`, acceptance has already committed: project files are neither rechecked nor overwritten, and recovery only finishes the plan update and removes `accept-tx.json`.
+- If `state.json` is still `old_state` and one or more files match neither `base` nor `work`, `accept ID` fails with `project_changed` listing `conflicting_paths` and suggesting both `accept ID` (after resolving conflicts) and `accept ID --abort`.
+- Run `accept ID --abort` **only on explicit user request**. It restores only files still equal to `work` back to `base`, leaves foreign edits untouched, removes `accept-tx.json`, leaves the stage in `review`, and returns `reverted_paths`, `already_base_paths`, and `conflicting_paths`. An interrupted rollback records `aborting: true` so normal `accept ID` refuses with `accept_pending` until `accept ID --abort` finishes. Once `state.json` equals `new_state`, `--abort` refuses with `accept_already_committed`. After rollback completes, `refresh-base` and a new `accept` can proceed (once conflicts are resolved).

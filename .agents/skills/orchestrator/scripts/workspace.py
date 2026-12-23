@@ -1,5 +1,6 @@
 """Snapshots of regular project files, review and guarded application."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
@@ -13,6 +14,7 @@ import tempfile
 from provider import Failure, KEY
 
 STATE = ".codex-orchestrator"
+LOCK_OWNER = STATE + "/lock.json"
 CACHES = {".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__"}
 ARTIFACT_DIRS = {".pio", "node_modules", ".venv", "target"}
 NAME_ONLY_DIRS = {".git", ".agents", ".codex"}
@@ -55,16 +57,40 @@ def save(path, data):
     atomic(path, json.dumps(data, ensure_ascii=False, indent=2).encode())
 
 
+def lock_owner(root):
+    try:
+        raw = json.loads(child(root, LOCK_OWNER).read_bytes())
+    except (OSError, ValueError, Failure):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid, started_at = raw.get("pid"), raw.get("started_at")
+    if type(pid) is not int or not 0 < pid < 2**31 or not isinstance(started_at, str) or not started_at:
+        return None
+    return dict(pid=pid, started_at=started_at)
+
+
 @contextmanager
 def lock(root):
     path = child(root, STATE + ".lock")
     try:
         path.mkdir()
     except FileExistsError:
-        raise Failure("project_busy") from None
+        owner = lock_owner(root)
+        raise Failure("project_busy", owner if owner is not None else "") from None
+    owner_path = child(root, LOCK_OWNER)
+    wrote_owner = False
+    try:
+        save(owner_path, dict(pid=os.getpid(), started_at=datetime.now(timezone.utc).isoformat()))
+        wrote_owner = True
+    except BaseException:
+        path.rmdir()
+        raise
     try:
         yield
     finally:
+        if wrote_owner:
+            owner_path.unlink(missing_ok=True)
         path.rmdir()
 
 
