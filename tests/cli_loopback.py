@@ -110,6 +110,12 @@ class Loopback(unittest.TestCase):
                 with patch.object(p, "API", f"http://127.0.0.1:{server.server_port}/api/v1"), \
                         patch.object(p, "upstream", side_effect=lambda t: HTTPConnection(
                             "127.0.0.1", server.server_port, timeout=t)), \
+                        patch.object(p, "_key_observation", return_value=(
+                            type("KB", (), {"limit": None, "limit_remaining": None,
+                                            "effective_budget_remaining": None})(), None)), \
+                        patch.object(p, "_credits_observation", return_value=(
+                            type("AC", (), {"total_credits": p.Decimal("100"), "total_usage": p.Decimal("0"),
+                                            "balance": p.Decimal("100")})(), None, True)), \
                         patch.object(os, "environ", dict(os.environ) | {p.KEY: SECRET, "NO_PROXY": "127.0.0.1"}):
                     route = f"endpoint={ENDPOINT}" if pinned and not resume else ""
                     run = o.handle(root, "init", data={

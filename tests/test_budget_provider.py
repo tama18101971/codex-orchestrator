@@ -36,10 +36,16 @@ def post(server, env, body=None):
         return response.status, response.read()
 
 
-def fake_connection(status=200):
+def credits_reading(value="100"):
+    return SimpleNamespace(total_credits=Decimal(value), total_usage=Decimal("0"),
+                           balance=Decimal(value)), None, True
+
+
+def fake_connection(status=200, body=b""):
     conn = Mock()
     conn.getresponse.return_value.status = status
     conn.getresponse.return_value.getheader.return_value = None
+    conn.getresponse.return_value.read.return_value = body
     conn.getresponse.return_value.readline.side_effect = [
         b'data: {"type":"response.completed","response":{}}\n', b'']
     return conn
@@ -51,26 +57,33 @@ class BudgetTransport(unittest.TestCase):
                     dict(CFG, poll_seconds=0), dict(CFG, grace_seconds=61)):
             with self.subTest(bad=bad), self.assertRaisesRegex(p.Failure, 'invalid_budget'):
                 p.check_budget(bad)
-        for value, reason in ((reading("0"),"reserve_reached"), (reading("1"),"reserve_reached"),
-                              (reading(None),"no_key_limit"), ((None,"access_denied"),"access_denied"),
-                              ((None,"timeout"),"timeout")):
+        for value, credits, reason in (
+                (reading("0"), credits_reading("100"), "reserve_reached"),
+                (reading("1"), credits_reading("100"), "reserve_reached"),
+                (reading(None), (None, "access_denied", False), "no_key_limit"),
+                ((None, "access_denied"), credits_reading("100"), "access_denied"),
+                ((None, "timeout"), credits_reading("100"), "timeout")):
             with self.subTest(reason=reason), patch.object(p, "_key_observation", return_value=value), \
+                    patch.object(p, "_credits_observation", return_value=credits), \
                     self.assertRaises(p.Failure) as raised:
                 p.check_budget(CFG)
             self.assertEqual((raised.exception.code, raised.exception.detail["reason"]),
                              ("budget_pause", reason))
-        with patch.object(p, "_key_observation", return_value=reading("1.00001")):
+        with patch.object(p, "_key_observation", return_value=reading("1.00001")), \
+                patch.object(p, "_credits_observation", return_value=credits_reading("100")):
             self.assertIsNone(p.check_budget(CFG))
 
     def test_bounded_observation_abandons_late_reader(self):
         waiting = threading.Event()
         guard = p.BudgetGuard(CFG)
         guard.observation_timeout = .01
-        def delayed():
+        def delayed(timeout=10):
             waiting.wait(5)
             return reading("9")
         try:
-            with patch.object(p, "_key_observation", side_effect=delayed), self.assertRaises(p.Failure) as error:
+            with patch.object(p, "_key_observation", side_effect=delayed), \
+                    patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
+                    self.assertRaises(p.Failure) as error:
                 guard.check(retry=True)
             self.assertEqual(error.exception.detail["reason"], "observation_timeout")
             self.assertTrue(guard.paused.is_set())
@@ -97,6 +110,7 @@ class BudgetTransport(unittest.TestCase):
         upstream = fake_connection()
         with patch.dict(os.environ, {p.KEY:KEY}), patch.object(p, "upstream", return_value=upstream), \
              patch.object(p, "_key_observation", side_effect=[reading("5"), reading("1")]) as check, \
+             patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
              p.route(dict(model=MODEL), env, row, time.monotonic()+15, guard) as (_, server):
             self.assertNotEqual(env[p.KEY], KEY)
             self.assertEqual(post(server,env,{"model":MODEL,"provider":{"only":["other"]}})[0], 200)
@@ -119,6 +133,7 @@ class BudgetTransport(unittest.TestCase):
                 conn = fake_connection()
                 with patch.dict(os.environ, {p.KEY:KEY}), patch.object(p, "upstream",return_value=conn), \
                      patch.object(p, "_key_observation",side_effect=[(None,"timeout"), second]) as check, \
+                     patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
                      p.route(dict(model=MODEL,endpoint="test/x",provider_name="Test"),env,row,
                              time.monotonic()+15,guard) as (_,server):
                     self.assertEqual(post(server,env)[0],expected)
@@ -132,6 +147,7 @@ class BudgetTransport(unittest.TestCase):
         conn = fake_connection(402)
         with patch.dict(os.environ,{p.KEY:KEY}), patch.object(p,"upstream",return_value=conn), \
              patch.object(p,"_key_observation",return_value=reading("9")), \
+             patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
              p.route(dict(model=MODEL), env, {}, time.monotonic()+15,guard) as (_,server):
             self.assertEqual(post(server,env)[0],402)
             self.assertEqual(guard.detail["reason"],"provider_payment_required")
@@ -142,12 +158,14 @@ class BudgetTransport(unittest.TestCase):
         guard, conn = p.BudgetGuard(CFG), fake_connection()
         reading_started, release = threading.Event(), threading.Event()
 
-        def read():
+        def read(timeout=10):
             reading_started.set()
             release.wait(5)
             return reading("9")
 
-        with patch.object(p, "_key_observation", side_effect=read), ThreadPoolExecutor(2) as pool:
+        with patch.object(p, "_key_observation", side_effect=read), \
+                patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
+                ThreadPoolExecutor(2) as pool:
             sending = pool.submit(guard.send, conn, b"{}", {}, p.RelayMetrics({}, None), time.monotonic()+15)
             try:
                 self.assertTrue(reading_started.wait(3))
@@ -186,7 +204,9 @@ class BudgetTransport(unittest.TestCase):
         conn.request.side_effect = write
         conn.sock.shutdown.side_effect = lambda _: release.set()
         metrics, deadline = p.RelayMetrics(row, None), time.monotonic()+15
-        with patch.object(p, "_key_observation", return_value=reading("9")), ThreadPoolExecutor(2) as pool:
+        with patch.object(p, "_key_observation", return_value=reading("9")), \
+                patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
+                ThreadPoolExecutor(2) as pool:
             sending = pool.submit(guard.send, conn, b"{}", {}, metrics, deadline)
             try:
                 self.assertTrue(writing.wait(3))
@@ -227,13 +247,15 @@ class BudgetTransport(unittest.TestCase):
 
         in_response = threading.Event()
 
-        def read_balance():
+        def read_balance(timeout=10):
             value = "0" if in_response.is_set() else "9"
             observations.append(value)
             return reading(value)
 
         with patch.dict(os.environ, {p.KEY: KEY}), patch.object(p, "upstream", new=lambda _: conn), \
-                patch.object(p, "_key_observation", new=read_balance), ThreadPoolExecutor(1) as pool:
+                patch.object(p, "_key_observation", new=read_balance), \
+                patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
+                ThreadPoolExecutor(1) as pool:
             def response():
                 self.assertEqual(observations, ["9"], "admission must have read the balance once")
                 self.assertEqual(metrics.active[1]["phase"], "headers")
@@ -290,6 +312,7 @@ class BudgetTransport(unittest.TestCase):
 
     def test_guarded_run_declines_before_cli_or_catalog_unlike_direct_mode(self):
         with patch.dict(os.environ,{p.KEY:KEY}), patch.object(p,"_key_observation",return_value=reading("0")), \
+             patch.object(p, "_credits_observation", return_value=credits_reading("100")), \
              patch.object(p,"catalog") as catalog, patch.object(p,"process") as cli, self.assertRaises(p.Failure) as err:
             p.run(Path.cwd(),"task",MODEL,None,dict(launches=0,retries=0),lambda:True,budget=CFG)
         self.assertEqual(err.exception.code,"budget_pause")

@@ -49,8 +49,8 @@ def read(path, size=STATE_LIMIT):
 
 def safe(value):
     raw = encode(value)
-    key = os.environ.get(KEY, "").encode("utf-8")
-    if key and key in raw:
+    if any(secret and secret.encode("utf-8") in raw
+           for secret in (os.environ.get(KEY, ""), os.environ.get("OPENROUTER_MANAGEMENT_KEY", ""))):
         fail("secret_in_input")
     return raw
 

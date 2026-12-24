@@ -132,6 +132,9 @@ class Runtime(unittest.TestCase):
         self.usage = self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.probe = self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
         self.sleep = self.enterContext(patch.object(p.time, "sleep"))
+        self.enterContext(patch.object(o, "effective_budget", return_value=None))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
         self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
@@ -1891,6 +1894,9 @@ class Stage1Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(patch.object(o, "effective_budget", return_value=None))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
         self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
@@ -2400,6 +2406,9 @@ class Stage2Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(patch.object(o, "effective_budget", return_value=None))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
         self.enterContext(patch.object(p.time, "sleep"))
 
     def test_defect_e_unpinned_unguarded_run_uses_relay_and_ephemeral_token(self):
@@ -2985,6 +2994,9 @@ class Stage3Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
+        self.enterContext(patch.object(o, "effective_budget", return_value=None))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
         self.enterContext(_stub_unpinned_route(self))
 
     def _init_git(self, ignore=b"*.o\n"):

@@ -194,6 +194,60 @@ class BundleCli(unittest.TestCase):
         self.assertEqual(run["budget"]["reserve_usd"], "1.25")
         self.assertEqual(run["attempt"], 0)
 
+    def test_default_openrouter_budget_in_route_and_legacy_reimport(self):
+        paid_exec = dict(provider="openrouter", model="example/test")
+        preview = self.call("bundle-preview", dict(self.base, execution=paid_exec))
+        expected_budget = dict(reserve_usd="0.5", poll_seconds=60, grace_seconds=5)
+        self.assertEqual(preview["execution"]["budget"], expected_budget)
+        explicit_default = self.call("bundle-preview", dict(self.base, execution=dict(paid_exec, reserve_usd="0.50")))
+        self.assertEqual(explicit_default["approval"], preview["approval"])
+        explicit_other = self.call("bundle-preview", dict(self.base, execution=dict(paid_exec, reserve_usd="1.00")))
+        self.assertNotEqual(explicit_other["approval"]["execution_sha256"], preview["approval"]["execution_sha256"])
+
+        # :free without reserve_usd keeps no budget in route.
+        free_preview = self.call("bundle-preview", dict(self.base, execution=dict(provider="openrouter", model="example/test:free")))
+        self.assertNotIn("budget", free_preview["execution"])
+
+        # Simulate a bundle imported BEFORE default budget was added (no budget in receipt, state, or plan).
+        run_id = hashlib.sha256(b"planbundle-v1:line-count:1").hexdigest()[:16]
+        content = dict(plan_id="line-count", revision=1, sha256=preview["sha256"])
+        legacy_route = dict(provider="openrouter", model="example/test", effort=None, iterations=3)
+        legacy_approval = dict(content, execution_sha256=hashlib.sha256(
+            json.dumps(legacy_route, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest())
+        # Old approval without budget is rejected now that budget is part of execution_sha256.
+        self.assertEqual(
+            self.call("bundle-import", dict(self.base, execution=paid_exec, approval=legacy_approval), ok=False)["error"],
+            "bundle_approval_mismatch",
+        )
+        # Import once with the current approval, then downgrade receipt/state/plan to pre-change layout.
+        first = self.call("bundle-import", dict(self.base, execution=paid_exec, approval=preview["approval"]))
+        self.assertEqual(first["id"], run_id)
+        receipt_path = self.state / "imports/line-count/1.json"
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt["execution"] = legacy_route
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        state_path = self.state / "runs" / run_id / "state.json"
+        saved = json.loads(state_path.read_bytes())
+        saved.pop("budget", None)
+        state_path.write_text(json.dumps(saved), encoding="utf-8")
+        plan_path = self.root / first["plan"]
+        # Match markdown() spacing and LF endings: remove the blank line and OpenRouter reserve line.
+        raw_plan = plan_path.read_bytes().replace(b"\n\nOpenRouter reserve: 0.50 USD; poll: 60 s", b"")
+        plan_path.write_bytes(raw_plan)
+
+        # Re-importing the pre-change bundle succeeds idempotently with no conflict or second run.
+        reimported = self.call("bundle-import", dict(self.base, execution=paid_exec, approval=preview["approval"]))
+        self.assertEqual(reimported["id"], run_id)
+        self.assertFalse(reimported["imported"])
+        self.assertEqual([item.name for item in (self.state / "runs").iterdir()], [run_id])
+        # Trying to re-import with a non-default reserve still fails as execution changed.
+        self.assertEqual(
+            self.call("bundle-import", dict(self.base, execution=dict(paid_exec, reserve_usd="1.00"),
+                                            approval=explicit_other["approval"]), ok=False)["error"],
+            "bundle_execution_changed",
+        )
+
     def test_concurrent_imports_never_create_duplicate_runs(self):
         data = self.approved()
         with ThreadPoolExecutor(max_workers=2) as pool:

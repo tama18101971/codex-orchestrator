@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from provider import Failure, KEY
+from provider import Failure, KEY, contains_secret, stripped_env
 
 STATE = ".codex-orchestrator"
 LOCK_OWNER = STATE + "/lock.json"
@@ -236,14 +236,13 @@ def preserve_excluded(sandbox, target, scope, names, project_root=None, excluded
     candidates = [name for name in prelim if name not in ignored]
     if not candidates:
         return []
-    secret = os.environ.get(KEY, "").encode()
     payloads = []
     for name in candidates:
         src = child(sandbox, name)
         if not src.is_file():
             continue
         data = src.read_bytes()
-        if secret and secret in data:
+        if contains_secret(data):
             raise Failure("secret_in_workspace")
         payloads.append((name, src, data))
     if not payloads:
@@ -277,7 +276,7 @@ def git_ignored(root, paths):
 
 
 def git_env():
-    return {k: v for k, v in os.environ.items() if k.upper() != KEY}
+    return stripped_env()
 
 
 def files(root, project=False):
@@ -323,14 +322,13 @@ def copy(source, target, project=False, include=None, exclude=None):
     if not source.is_dir() or source.resolve() != source.absolute() or target.exists() and any(target.iterdir()):
         raise Failure("unsafe_snapshot")
     target.mkdir(parents=True, exist_ok=True)
-    secret = os.environ.get(KEY, "").encode()
     for name in files(source, project):
         if include is not None and not matches(name, include):
             continue
         if exclude is not None and name in exclude:
             continue
         src, dst = source / name, child(target, name)
-        if secret and secret in src.read_bytes():
+        if contains_secret(src.read_bytes()):
             raise Failure("secret_in_workspace")
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)

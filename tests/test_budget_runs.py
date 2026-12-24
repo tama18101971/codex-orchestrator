@@ -142,11 +142,16 @@ class BudgetFlow(unittest.TestCase):
             self.assertEqual(self.cli("parse", data={"command": "$orchestrator " + action})["action"], action)
         self.assertNotIn("action", self.cli("parse", data={"command": CMD + " -- explain $orchestrator resume"}))
         for opts in (" reserve_usd=0", " reserve_usd=-1", " reserve_usd=NaN", " reserve_usd=Infinity",
-                     " reserve_usd=1 budget_interval=0", " reserve_usd=1 budget_interval=3601",
-                     " budget_interval=60"):
+                     " reserve_usd=1 budget_interval=0", " reserve_usd=1 budget_interval=3601"):
             with self.subTest(opts=opts):
                 self.assertIn("error", self.cli("parse", data={"command": CMD + opts + " -- work"}))
+        # budget_interval no longer requires reserve_usd on paid OpenRouter models (defaults to 0.50 USD).
+        interval_only = self.cli("parse", data={"command": CMD + " budget_interval=30 -- work"})
+        self.assertEqual(interval_only["budget"], dict(reserve_usd="0.50", poll_seconds=30, grace_seconds=5))
+        # :free with budget_interval and no reserve_usd still requires reserve_usd.
+        self.assertIn("error", self.cli("parse", data={"command": CMD + ":free budget_interval=60 -- work"}))
         self.assertIn("error", self.cli("parse", data={"command": "$orchestrator model=sol" + GUARD + " -- work"}))
+        self.assertIn("error", self.cli("parse", data={"command": "$orchestrator model=sol budget_interval=60 -- work"}))
         parsed = self.cli("parse", data={"command": CMD + GUARD + " -- проверка"})
         self.assertEqual(parsed.get("task"), "проверка")
 
@@ -298,13 +303,21 @@ class BudgetFlow(unittest.TestCase):
         self.assertEqual(self.events("worker"), [])
 
     def test_guard_disabled_and_usage_backwards_compatible(self):
-        ident = self.start(command=CMD + " -- legacy")
-        self.assertEqual(self.cli("run", ident, mode="legacy")["status"], "review")
-        self.assertEqual(self.events("worker"), [[1, False]])
+        # Paid OpenRouter without reserve_usd now uses the default 0.50 USD guard.
+        ident = self.start(command=CMD + " -- paid-default")
+        self.assertEqual(self.state(ident)["budget"]["reserve_usd"], "0.50")
+        self.assertEqual(self.cli("run", ident, mode="finish")["status"], "review")
+        self.assertEqual(self.events("worker"), [[1, True]])
         self.assertEqual(self.cli("usage"), {"key_usage_usd": 2.5})
+        # :free without explicit reserve_usd runs without a budget guard.
+        free_id = self.start(command=CMD + ":free -- free-run")
+        self.assertNotIn("budget", self.state(free_id))
+        self.assertEqual(self.cli("run", free_id, mode="legacy")["status"], "review")
+        self.assertEqual(self.events("worker"), [[1, True], [1, False]])
         native = self.start(command="$orchestrator sol -- native")
         self.assertIn("message", self.cli("run", native, mode="legacy"))
-        self.assertEqual(self.events("balance"), [])
+        # Native OpenAI and :free never trigger balance checks (only the 1 paid OpenRouter run did).
+        self.assertEqual(len(self.events("balance")), 1)
 
 
 if __name__ == "__main__":

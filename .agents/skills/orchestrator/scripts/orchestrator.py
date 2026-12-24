@@ -46,18 +46,38 @@ def iterations(value):
     raise Failure("bad_iterations")
 
 
+DEFAULT_RESERVE_USD = "0.50"
+DEFAULT_BUDGET = dict(reserve_usd=DEFAULT_RESERVE_USD, poll_seconds=60, grace_seconds=5)
+
+
+def effective_budget(state):
+    """Return the active budget policy, defaulting paid OpenRouter tasks to 0.50 USD."""
+    if "budget" in state:
+        return state["budget"]
+    if state.get("provider") == "openrouter" and not str(state.get("model", "")).endswith(":free"):
+        return dict(DEFAULT_BUDGET)
+    return None
+
+
 def _budget(params):
-    """Only attach a policy to explicitly guarded OpenRouter assignments."""
-    if "reserve_usd" not in params:
-        if "budget_interval" in params:
-            raise Failure("reserve_required")
-        return
+    """Attach a budget guard to paid OpenRouter tasks by default, or when reserve_usd is explicit."""
+    has_reserve = "reserve_usd" in params
+    has_interval = "budget_interval" in params
     if params["provider"] != "openrouter":
-        raise Failure("budget_requires_openrouter")
-    reserve = params.pop("reserve_usd")
-    if (len(reserve) > 64 or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", reserve)
-            or Decimal(reserve) <= 0):
-        raise Failure("invalid_reserve")
+        if has_reserve or has_interval:
+            raise Failure("budget_requires_openrouter")
+        return
+    if not has_reserve:
+        if params["model"].endswith(":free"):
+            if has_interval:
+                raise Failure("reserve_required")
+            return
+        reserve = DEFAULT_RESERVE_USD
+    else:
+        reserve = params.pop("reserve_usd")
+        if (len(reserve) > 64 or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", reserve)
+                or Decimal(reserve) <= 0):
+            raise Failure("invalid_reserve")
     interval = params.pop("budget_interval", "60")
     if not re.fullmatch(r"[0-9]{1,4}", interval) or not 1 <= int(interval) <= 3600:
         raise Failure("invalid_budget_interval")
@@ -1541,7 +1561,7 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
         try:
             with ws.child(sandbox, NOTES).open("rb") as stream:
                 raw = stream.read(8193)
-            if len(raw) > 8192 or os.environ[KEY].encode() in raw:
+            if len(raw) > 8192 or provider.contains_secret(raw):
                 raise ValueError
             summary = raw.decode("utf-8-sig").strip()
         except (OSError, ValueError, Failure):
@@ -1559,7 +1579,7 @@ def checkpoint(sandbox, folder, state, row, baseline, current):
                   summary=summary, changed_paths=paths, check_results=row.get("check_results", []),
                   activity=live_metrics(row),
                   updated_at=datetime.now(timezone.utc).isoformat())
-    if os.environ[KEY] not in json.dumps(report, ensure_ascii=False):
+    if not provider.contains_secret(json.dumps(report, ensure_ascii=False)):
         ws.save(ws.child(folder, f"interim-{state['attempt']}.json"), report)
         state["interim_report"] = report
 
@@ -1661,9 +1681,13 @@ def monitor(sandbox, folder, state, row, stop, baseline, interval=30):
         stop.wait(interval)
 
 
-def external(root, folder, state, row, timeout, tools):
+_UNSET = object()
+
+
+def external(root, folder, state, row, timeout, tools, budget=_UNSET):
     if not os.environ.get(KEY, "").strip():
         raise Failure("missing_key")
+    policy = effective_budget(state) if budget is _UNSET else budget
     base, work = (ws.child(folder, name) for name in ("base", work_name(state)))
     stage = state["stages"][state["stage"]]
     if not base.exists():
@@ -1702,7 +1726,7 @@ def external(root, folder, state, row, timeout, tools):
             report = provider.run(sandbox, assignment(state), state["model"], state["effort"],
                                   row, lambda: ws.index(sandbox) == original,
                                   timeout, state["readonly"], tools, endpoint=state.get("endpoint"),
-                                  **({"budget": state["budget"]} if "budget" in state else {}))
+                                  **({"budget": policy} if policy is not None else {}))
         finally:
             budget_stopping = getattr(sys.exc_info()[1], "code", "") == "budget_pause"
             stop.set()
@@ -1793,7 +1817,7 @@ def project_signature(root, stage):
 def pause_for_budget(root, run, folder, state, detail):
     """Publish a checkpoint without accepting it. Preserve its identity on low-balance retries."""
     saved = json.loads(ws.child(run, "state.json").read_bytes())
-    policy = state["budget"]
+    policy = effective_budget(state)
     p = state.get("budget_pause")
     if p is None:
         base = ws.child(folder, "base")
@@ -1805,10 +1829,15 @@ def pause_for_budget(root, run, folder, state, detail):
                  fix_done=list(state.get("fix_done", [])))
     p = dict(p, reason=detail["reason"], remaining_usd=detail.get("remaining_usd"),
              reserve_usd=policy["reserve_usd"], next_command="$orchestrator resume")
+    for field in ("source", "limit_source", "error_reason", "message", "credits_warning"):
+        p[field] = detail.get(field)
     state.update(status="paused_budget", budget_pause=p)
     state.pop("controller_pid", None)
     update_plan(root, run, saved, state)
-    return dict(run_summary(state), budget_pause=p, next_command=p["next_command"])
+    result = dict(run_summary(state), budget_pause=p, next_command=p["next_command"])
+    if p["credits_warning"] is not None:
+        result["credits_warning"] = p["credits_warning"]
+    return result
 
 
 def verify_pause(root, folder, state):
@@ -1970,12 +1999,15 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
     elif action == "run":
         if phase not in ("ready", "interrupted") and not (explicit_resume and phase == "paused_budget"):
             raise Failure("invalid_phase", phase)
+        budget_state = {}
+        policy = effective_budget(state) if not native else None
         if not native:
-            if "budget" in state:
+            if policy is not None:
                 if phase == "paused_budget":
                     verify_pause(root, folder, state)
                 try:
-                    provider.check_budget(state["budget"])
+                    with provider.budget_session(budget_state):
+                        provider.check_budget(policy)
                 except Failure as exc:
                     if exc.code != "budget_pause":
                         raise
@@ -2025,8 +2057,14 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         try:
             before = provider.key_usage() if os.environ.get(KEY) else None
             try:
-                report = external(root, folder, state, row, timeout, tools)
+                with provider.budget_session(budget_state):
+                    report = external(root, folder, state, row, timeout, tools, budget=policy)
             finally:
+                if budget_state.get("credits_warning") is not None and "credits_warning" not in row:
+                    row["credits_warning"] = budget_state["credits_warning"]
+                    warnings = row.setdefault("budget_warnings", [])
+                    if not any(w.get("code") == budget_state["credits_warning"]["code"] for w in warnings):
+                        warnings.append(budget_state["credits_warning"])
                 row["key_usage_delta_usd"] = None
                 if before is not None and row["launches"]:
                     after = provider.key_usage()
@@ -2041,7 +2079,7 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
                     issues.append("no_correction_activity")
         except BaseException as exc:
             row.update(result=getattr(exc, "code", "interrupted"), seconds=round(time.time()-state["start"], 3))
-            if row["result"] == "budget_pause" and "budget" in state:
+            if row["result"] == "budget_pause" and policy is not None:
                 result = pause_for_budget(root, run, folder, state, exc.detail)
                 finish_progress(folder, state, row)
                 record(root, row)
@@ -2126,8 +2164,11 @@ def execute(root, run, state, action, data, timeout, tools, *, explicit_resume=F
         finish_progress(folder, state, row)
     persist(root, run, state)
     record(root, row)
-    return dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row,
-                pending_verify=pending(state), **snapshot_info(state))
+    output = dict(status=state["status"], report=report, changes=state.get("changes"), metrics=row,
+                  pending_verify=pending(state), **snapshot_info(state))
+    if not native and row.get("credits_warning") is not None:
+        output["credits_warning"] = row["credits_warning"]
+    return output
 
 
 def pytest_plugins():
@@ -2185,8 +2226,7 @@ def _check_bundle_request(root, action, data):
             or data.keys() - required - ({"approval"} if action == "bundle-import" else set())):
         raise Failure("invalid_bundle_request")
     bundle, digest = planbundle.load(root, data["plan_id"], data["revision"])
-    secret = os.environ.get(KEY)
-    if secret and secret in json.dumps(bundle, ensure_ascii=False):
+    if provider.contains_secret(json.dumps(bundle, ensure_ascii=False)):
         raise Failure("secret_in_input")
     prepared = planbundle.adapt(root, bundle, data["execution"])
     state = create(prepared)
@@ -2234,7 +2274,21 @@ def _import_bundle(root, state, route, content):
         if record.get("approval") != content:
             raise Failure("bundle_revision_changed")
         recorded = record.get("execution")
-        if not isinstance(recorded, dict) or recorded.keys() != route.keys() or _bundle_route(recorded) != route:
+        if not isinstance(recorded, dict):
+            raise Failure("bundle_execution_changed")
+        allowed_keys = route.keys()
+        legacy_default = (
+            "budget" not in recorded
+            and "budget" in route
+            and route.get("provider") == "openrouter"
+            and isinstance(route.get("model"), str)
+            and not route["model"].endswith(":free")
+            and route["budget"] == _bundle_route({"budget": DEFAULT_BUDGET})["budget"]
+        )
+        if recorded.keys() != allowed_keys and not (legacy_default and recorded.keys() == allowed_keys - {"budget"}):
+            raise Failure("bundle_execution_changed")
+        expected_recorded = {k: v for k, v in route.items() if k != "budget"} if legacy_default else route
+        if _bundle_route(recorded) != expected_recorded:
             raise Failure("bundle_execution_changed")
     else:
         if run.exists() or plan_path.exists():
@@ -2364,8 +2418,9 @@ def handle(root, action, name="", data=None, timeout=provider.DEFAULT_TIMEOUT, t
                 result["accept_transaction"] = accept_tx_info
             if "plan_bundle" in state:
                 result["plan_bundle"] = state["plan_bundle"]
-            if "budget" in state:
-                result["budget"] = state["budget"]
+            policy = effective_budget(state)
+            if policy is not None:
+                result["budget"] = policy
             if "budget_pause" in state:
                 result["budget_pause"] = state["budget_pause"]
                 result["next_command"] = "$orchestrator resume"
@@ -2419,7 +2474,6 @@ def main():
     parser.add_argument("--abort", action="store_true", help="roll back an interrupted accept transaction to base where files still match work")
     parser.add_argument("--tool-dir", action="append", default=[], type=Path)
     args = parser.parse_args()
-    secret = os.environ.get(KEY, "")
     def cancel(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, cancel)
@@ -2442,7 +2496,7 @@ def main():
             data = None if args.action == "resume" and not raw.strip() else json.loads(raw)
             if args.independent and not isinstance(data, dict):
                 raise Failure("independent_report_required")
-            if secret and secret in json.dumps(data, ensure_ascii=False):
+            if provider.contains_secret(json.dumps(data, ensure_ascii=False)):
                 raise Failure("secret_in_input")
         tools = [p.resolve(strict=True) for p in args.tool_dir]
         if any(not p.is_dir() or p in (Path.home(), Path.cwd(), Path(p.anchor)) for p in tools):
@@ -2452,7 +2506,7 @@ def main():
         result = handle(Path.cwd(), args.action, args.name, data, args.timeout, tools,
                         run_check=args.run, abort_accept=args.abort)
         output = json.dumps(result, ensure_ascii=False)
-        if secret and secret in output:
+        if provider.contains_secret(output):
             raise Failure("secret_in_result")
         print(output)
         return 0

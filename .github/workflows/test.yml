@@ -31,6 +31,7 @@ jobs:
       - run: python tests/test_installers.py --shell ${{ matrix.installer }} ${{ matrix.extra }}
       - run: python tests/test_openrouter_key_balance.py
       - run: python tests/test_budget_provider.py
+      - run: python tests/test_budget_credits.py
       - run: python tests/test_budget_runs.py
       - run: python tests/test_planbundle.py
       - run: python tests/test_project_planner.py

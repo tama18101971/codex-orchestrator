@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from provider import Failure, KEY
+from provider import Failure, KEY, contains_secret
 import workspace as ws
 
 MAX_BYTES = 1024 * 1024
@@ -99,8 +99,7 @@ def load(root, plan_id, revision):
         reject("invalid_bundle_reference")
     validate(root, bundle)
     encoded = canonical(bundle)
-    secret = os.environ.get(KEY, "")
-    if secret and secret.encode("utf-8") in encoded:
+    if contains_secret(encoded):
         reject("secret_in_input")
     return bundle, hashlib.sha256(encoded).hexdigest()
 
