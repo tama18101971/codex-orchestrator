@@ -33,7 +33,7 @@ $orchestrator provider=openrouter model=z-ai/glm-5.3-flash reserve_usd=1.00 budg
 
 ### Баланс аккаунта и `OPENROUTER_MANAGEMENT_KEY`
 
-Эндпоинт `GET /api/v1/key` возвращает только `limit_remaining` (собственный лимит ключа) и `effective_budget.remaining_usd` (guardrail/workspace/key бюджеты), но не баланс аккаунта. Чтобы проверять общий баланс (`total_credits - total_usage`) через `GET /api/v1/credits`, хост читает переменную `OPENROUTER_MANAGEMENT_KEY` (если она не задана, пробует `OPENROUTER_API_KEY`).
+Эндпоинт `GET /api/v1/key` возвращает только `limit_remaining` (собственный лимит ключа) и `effective_budget.remaining_usd` (guardrail/workspace/key бюджеты), но не баланс аккаунта. Чтобы проверять общий баланс (`total_credits - total_usage`) через `GET /api/v1/credits`, хост читает переменную `OPENROUTER_MANAGEMENT_KEY` (если она не задана, пробует `OPENROUTER_API_KEY`). Личному ключу владельца аккаунта или администратора организации `/api/v1/credits` может быть доступен сразу, поэтому отдельный management-ключ в таком случае может быть не нужен.
 
 1. Создайте management-ключ **уровня аккаунта** на странице [OpenRouter Management API Keys](https://openrouter.ai/settings/management-keys) (workspace-ключи получают `403` на `/api/v1/credits`). Задайте срок действия ключа. Management-ключом нельзя вызывать модели; контроллер использует его **только** для `GET /api/v1/credits` и исключает из Codex CLI, песочницы исполнителя, дочерних процессов, логов, state-файлов, аргументов командной строки и Git.
 2. Задавайте `OPENROUTER_MANAGEMENT_KEY` **только на одну сессию** — **не** используйте `setx` или постоянные переменные пользователя, потому что постоянную переменную может прочитать любой другой процесс того же пользователя:

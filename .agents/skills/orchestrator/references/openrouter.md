@@ -16,7 +16,7 @@ Run `check` before `init`: `{"model":"exact ID","effort":"high"}` (plus `"endpoi
 For paid `provider=openrouter` tasks (including previously saved paid runs without a stored `budget`), the budget guard is active by default with a `0.50` USD reserve and a `60`-second poll interval. Pass `reserve_usd=1.00` to override the default, and `budget_interval=60` (whole seconds `1`–`3600`, default `60`) to adjust polling; `budget_interval` does not require `reserve_usd` on paid models. `:free` models run without a guard unless `reserve_usd` is explicitly set (zero price is verified via the catalog; `budget_interval` without `reserve_usd` on `:free` returns `reserve_required`). `provider=openai` is unchanged (`reserve_usd` / `budget_interval` return `budget_requires_openrouter`). Forward explicit options in the original command to `init`. Never read or log either key yourself.
 
 The guard computes remaining funds as the minimum of known non-`null` values among:
-- account balance (`total_credits - total_usage`) from `GET /api/v1/credits` (using `OPENROUTER_MANAGEMENT_KEY` when set, otherwise falling back to `OPENROUTER_API_KEY`);
+- account balance (`total_credits - total_usage`) from `GET /api/v1/credits` (using `OPENROUTER_MANAGEMENT_KEY` when set, otherwise falling back to `OPENROUTER_API_KEY`; a personal key belonging to the account owner or org admin may not need a separate management key);
 - per-key `limit_remaining` from `GET /api/v1/key`;
 - `effective_budget.remaining_usd` from `GET /api/v1/key` (guardrail/workspace/key budgets).
 

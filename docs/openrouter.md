@@ -33,7 +33,7 @@ $orchestrator provider=openrouter model=z-ai/glm-5.3-flash reserve_usd=1.00 budg
 
 ### Account balance and `OPENROUTER_MANAGEMENT_KEY`
 
-OpenRouter's `GET /api/v1/key` reports only `limit_remaining` (the key's own cap) and `effective_budget.remaining_usd` (guardrail, workspace, and key budgets), not the account balance. To check total account credits (`total_credits - total_usage`) via `GET /api/v1/credits`, the host reads `OPENROUTER_MANAGEMENT_KEY` if set (otherwise it tries `OPENROUTER_API_KEY`).
+OpenRouter's `GET /api/v1/key` reports only `limit_remaining` (the key's own cap) and `effective_budget.remaining_usd` (guardrail, workspace, and key budgets), not the account balance. To check total account credits (`total_credits - total_usage`) via `GET /api/v1/credits`, the host reads `OPENROUTER_MANAGEMENT_KEY` if set (otherwise it tries `OPENROUTER_API_KEY`). A personal key created by the account owner or an organization admin may already access `/api/v1/credits`, so a separate management key may not be needed in that case.
 
 1. Create an **account-level** Management API key on [OpenRouter Management API Keys](https://openrouter.ai/settings/management-keys) (workspace-scoped management keys receive `403` on `/api/v1/credits`). Set an expiration date. A management key cannot call inference models; the controller uses it **only** for `GET /api/v1/credits` and excludes it from Codex CLI, the executor sandbox, child processes, logs, state files, command arguments, and Git.
 2. Set `OPENROUTER_MANAGEMENT_KEY` **for the current session only** — do **not** use `setx` or a persistent user environment variable, because persistent user variables can be read by other processes running under your account:
