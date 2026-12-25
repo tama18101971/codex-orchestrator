@@ -25,15 +25,35 @@ This is not account credit or accumulated spend. For spending to date, the exist
 
 ## Automatic budget pause
 
-The manual balance skill only reports the key limit. To protect a specific OpenRouter run, set a positive reserve in USD when starting the task. This example leaves a $1 reserve and sets the active check interval to 30 seconds; omit `budget_interval` for the 60-second default. Replace the model ID and task as needed.
+The manual balance skill only reports the key limit (`GET /api/v1/key`), not the account balance. For paid `provider=openrouter` tasks (including previously saved paid runs without a stored `budget`), automatic budget protection is **active by default** with a `0.50` USD reserve and a `60`-second check interval. Specify `reserve_usd` to override the default, and `budget_interval` (`1`–`3600` whole seconds, default `60`) to adjust polling; `budget_interval` does not require `reserve_usd` on paid models. `:free` models run without a guard unless you pass `reserve_usd` explicitly (passing `budget_interval` without `reserve_usd` on `:free` returns `reserve_required`). `provider=openai` is unchanged (`reserve_usd` and `budget_interval` return `budget_requires_openrouter`).
 
 ```text
 $orchestrator provider=openrouter model=z-ai/glm-5.3-flash reserve_usd=1.00 budget_interval=30 -- Inspect README.md
 ```
 
-The host checks the same key before paid work and monitors it while the attempt is active. No checks run for idle repositories. If the key's remaining limit reaches or drops below the reserve, or cannot be verified (including an uncapped key), the guard blocks new paid requests. A payment refusal from OpenRouter also pauses the guarded run. Work already in flight can still be billed: other repositories may share the same key and OpenRouter's accounting can lag. Set a provider-side key limit if you need a spending ceiling.
+### Account balance and `OPENROUTER_MANAGEMENT_KEY`
 
-On a pause, the orchestrator preserves the current work and last known checkpoint and gives the executor bounded time to stop. A partially completed stage is **not accepted**. Fix the key or raise its available allowance above the reserve, open the same repository (even in a fresh chat), and type `$orchestrator resume`. Resumption is explicit, uses the same run ID, and rechecks the key and saved files. Accepted stages are not repeated. The controller does not promise to resume an interrupted model request mid-generation. Use `$orchestrator status` to see what happened without calling a provider. Without `reserve_usd`, the budget guard is off; existing OpenAI runs are unchanged.
+OpenRouter's `GET /api/v1/key` reports only `limit_remaining` (the key's own cap) and `effective_budget.remaining_usd` (guardrail, workspace, and key budgets), not the account balance. To check total account credits (`total_credits - total_usage`) via `GET /api/v1/credits`, the host reads `OPENROUTER_MANAGEMENT_KEY` if set (otherwise it tries `OPENROUTER_API_KEY`).
+
+1. Create an **account-level** Management API key on [OpenRouter Management API Keys](https://openrouter.ai/settings/management-keys) (workspace-scoped management keys receive `403` on `/api/v1/credits`). Set an expiration date. A management key cannot call inference models; the controller uses it **only** for `GET /api/v1/credits` and excludes it from Codex CLI, the executor sandbox, child processes, logs, state files, command arguments, and Git.
+2. Set `OPENROUTER_MANAGEMENT_KEY` **for the current session only** — do **not** use `setx` or a persistent user environment variable, because persistent user variables can be read by other processes running under your account:
+   - PowerShell 7: `$env:OPENROUTER_MANAGEMENT_KEY = Read-Host -MaskInput` (then start Codex / the controller from that shell).
+   - Bash: `read -rs OPENROUTER_MANAGEMENT_KEY && export OPENROUTER_MANAGEMENT_KEY` (then start Codex / the controller from that shell).
+3. Check only presence, never print the value: `[bool]$env:OPENROUTER_MANAGEMENT_KEY` (PowerShell) or `test -n "$OPENROUTER_MANAGEMENT_KEY"` (Bash).
+
+### Guard rules and pause behavior
+
+The host checks `/api/v1/key` and `/api/v1/credits` concurrently (bounded by `observation_timeout`, 12 s by default) in preflight, before each billed POST, during active polling (`watch()`), and on explicit `resume`. Remaining funds equal the minimum of all known non-`null` values among account balance, `limit_remaining`, and `effective_budget.remaining_usd`. `null` means no limit (not `0`); negative values pause immediately.
+
+- **Without `OPENROUTER_MANAGEMENT_KEY` (or when it is rejected with `401`/`403`):** the controller emits one explicit warning (`management_key_missing` or `management_key_rejected`), stops calling `/api/v1/credits` for that run (rechecked on explicit `resume`), and:
+  - if the key has a spend limit, continues using the key limit and `effective_budget`;
+  - if the key has **no spend limit** (`limit` and `limit_remaining` are `null`), pauses with `no_key_limit` even if `effective_budget` exists. Set an account-level `OPENROUTER_MANAGEMENT_KEY` or configure a spend limit on `OPENROUTER_API_KEY`.
+- **Network errors, `429`, `5xx` from `/credits`:** follow the same policy as `/key` (one retry during active checks/POST, pause otherwise; unknown values are treated as neither `0` nor infinity).
+- **Relay `error.metadata.limit_source` backup (`402`/`403`):** `openrouter_credits`, `openrouter_key_limit`, `openrouter_guardrail_budget`, and `openrouter_workspace_budget` trigger `paused_budget` (forwarding status and body unchanged without logging the body). For `openrouter_credits` with `reason = weight_exceeds_budget`, the message explains that a single request exceeds the available budget even with a positive balance: reduce prompt/`max_tokens` or add credits before resuming. `openrouter_in_flight_budget` does **not** pause: the relay retries up to 3 times honoring `Retry-After` (default `5` s, max `60` s, never exceeding the run `deadline`; interrupted immediately on pause/stop) and ends the stage as `interrupted` with `openrouter_in_flight_budget` if exhausted. `403` without or with an unknown `limit_source` passes through without pausing; `402` without a known `limit_source` keeps `provider_payment_required`.
+
+If the remaining amount reaches or drops below the reserve, or cannot be verified, the guard blocks new paid requests. Work already in flight can still be billed: other repositories may share the same key and OpenRouter's accounting can lag. Set a provider-side key limit if you need a hard spending ceiling.
+
+On a pause, the orchestrator preserves the current work and last known checkpoint and gives the executor bounded time to stop. A partially completed stage is **not accepted**. Fix the issue or raise the available balance/limit above the reserve, open the same repository (even in a fresh chat), and type `$orchestrator resume`. Resumption is explicit, uses the same run ID, and rechecks the key limit, account balance, and saved files. Accepted stages are not repeated. The controller does not promise to resume an interrupted model request mid-generation. Use `$orchestrator status` to inspect `budget_pause.source`, `limit_source`, `error_reason`, `remaining_usd`, `reserve_usd`, `message`, and `credits_warning` without calling a provider.
 
 If the worker stops in the middle of a checklist write, the controller retains both completed tasks and completed review fixes from the same valid checkpoint. If a multi-stage budget pause is interrupted between saving state and updating the plan, status remains read-only. The next locked command can finish the interrupted write only when the exact recorded state and plan still match. If either file was edited, inspect the difference rather than overwriting it.
 
@@ -108,6 +128,29 @@ The script checks the [public catalog](https://openrouter.ai/api/v1/models) for 
 When `reasoning.supported_efforts` is a list, only listed levels that the CLI supports are allowed. A value of `null` permits levels supported by both the gateway and the CLI. If the field is missing or the list is empty, effort cannot be selected explicitly. `mandatory` rules out `none`. If you omit `effort`, the script does not pass `model_reasoning_effort`. An unsupported value produces `unsupported_effort` with the alternatives in `detail`. See the [OpenRouter reasoning guide](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) and [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 
 A free ID must appear in full in the catalog with zero input and output prices. At the time of the audit, `qwen/qwen3-coder:free` was absent and `deepseek/deepseek-v3.2` was available without effort selection. The list changes. Only an actual call tests whether the model handles the CLI’s complete tool set. The API may reject unsupported tools or parameters. See the [Responses API](https://openrouter.ai/docs/api_reference/responses/overview) and the [guide to `:free` variants](https://openrouter.ai/docs/guides/routing/model-variants/free).
+
+## Free live check (no spending)
+
+Use a separate test repository with `README.md` and keep `OPENROUTER_API_KEY` set only on the host. No model call is charged in any of the three cases below (each stops at preflight before calling the catalog or model):
+
+1. **Pause when `reserve_usd` is above account balance while key limit is higher (or unlimited):**
+   Ensure your API key's `limit_remaining` is strictly greater than your account balance (or `limit` is `null`), set `OPENROUTER_MANAGEMENT_KEY` for the session, and pick a paid model ID with `reserve_usd` above your account balance (for example, between the account balance and `limit_remaining`, or simply above the balance if the key has no limit):
+   ```text
+   $orchestrator provider=openrouter model=<paid-model-id> reserve_usd=<above-account-balance> -- Read README.md
+   ```
+   Expected: `status: paused_budget`, `budget_pause.source: "account_balance"`, `budget_pause.remaining_usd` showing the account balance, and `attempt: 0`. This reproduces the exact original case where the key limit has not run out yet but the account balance is low.
+2. **Default `0.50` USD reserve:**
+   On the same paid model without `reserve_usd`:
+   ```powershell
+   '{"command":"$orchestrator provider=openrouter model=<paid-model-id> -- Read README.md","readonly":true,"scope":[]}' | python -I -B .agents/skills/orchestrator/scripts/orchestrator.py init
+   ```
+   Check `status <id>`: `budget.reserve_usd` must be `"0.50"` and `budget.poll_seconds` must be `60`. (Do not invoke `run` unless you intend to execute a paid request, or verify preflight only when balance is `<= 0.50` USD.)
+3. **Key without spend limit and without `OPENROUTER_MANAGEMENT_KEY` -> `no_key_limit`:**
+   In a fresh shell without `OPENROUTER_MANAGEMENT_KEY` (`Remove-Item Env:OPENROUTER_MANAGEMENT_KEY -ErrorAction SilentlyContinue` or `unset OPENROUTER_MANAGEMENT_KEY`), using an `OPENROUTER_API_KEY` whose `limit` and `limit_remaining` are `null`:
+   ```powershell
+   python -I -B .agents/skills/orchestrator/scripts/orchestrator.py run <id>
+   ```
+   Expected: `status: paused_budget`, `budget_pause.reason: "no_key_limit"`, `credits_warning.code: "management_key_missing"`, a message advising to set `OPENROUTER_MANAGEMENT_KEY` or configure a key limit, and `attempt: 0`.
 
 ## Testing without paid requests
 

@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
@@ -17,7 +18,7 @@ import planbundle
 import provider as p
 import workspace as ws
 
-MODEL = "vendor/agent:free"
+MODEL = "vendor/agent"
 INFO = dict(model=MODEL, context=32768)
 SECRET = "dummy-unit-key-123"
 REPORT = dict(done=[1], status="done", summary="tested", build="passed", tests="passed")
@@ -132,9 +133,12 @@ class Runtime(unittest.TestCase):
         self.usage = self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.probe = self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
         self.sleep = self.enterContext(patch.object(p.time, "sleep"))
-        self.enterContext(patch.object(o, "effective_budget", return_value=None))
-        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
-        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(
+            SimpleNamespace(limit=p.Decimal("10"), limit_remaining=p.Decimal("5"),
+                            effective_budget_remaining=None), None)))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(
+            SimpleNamespace(total_credits=p.Decimal("100"), total_usage=p.Decimal("0"),
+                            balance=p.Decimal("100")), None, True)))
         self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
@@ -147,7 +151,7 @@ class Runtime(unittest.TestCase):
         setup = self.call("init", data)
         self.name = setup["plan"] or setup["id"]
 
-    def fake(self, args, prompt, work, env, timeout, stats=None):
+    def fake(self, args, prompt, work, env, timeout, stats=None, budget_guard=None):
         self.assertNotIn(SECRET, str(args) + prompt)
         self.assertNotIn("TOKEN", env)
         self.assertNotEqual(env["CODEX_HOME"], "wrong")
@@ -219,7 +223,7 @@ class Runtime(unittest.TestCase):
         self.start(stages=[dict(tasks=["part1"], scope=["src/"])] * 2)
         folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
 
-        def active(args, prompt, work, env, timeout, stats):
+        def active(args, prompt, work, env, timeout, stats, budget_guard=None):
             self.assertEqual(self.call("status")["status"], "running")
             with self.assertRaisesRegex(p.Failure, "project_busy"):
                 self.call("run")
@@ -242,7 +246,7 @@ class Runtime(unittest.TestCase):
     def test_final_command_time_from_cli_result(self):
         for durations in ([], [0.2, 0.3]):
             self.start()
-            def worker(*args):
+            def worker(*args, budget_guard=None):
                 return (*self.fake(*args), durations)
             with patch.object(p, "process", side_effect=worker):
                 metrics = self.call("run")["metrics"]
@@ -289,7 +293,7 @@ class Runtime(unittest.TestCase):
 
     def test_structured_fix_and_inherited_summary(self):
         self.start()
-        def first(args, prompt, work, *rest):
+        def first(args, prompt, work, *rest, budget_guard=None):
             (work / o.NOTES).write_text("prior", encoding="utf-8")
             return self.fake(args, prompt, work, *rest)
         with patch.object(p, "process", side_effect=first):
@@ -300,7 +304,7 @@ class Runtime(unittest.TestCase):
             self.call("fix", dict(feedback="fix", findings=[dict(issue, line=False)]))
         self.call("fix", dict(feedback="fix", findings=[issue, dict(summary="Format")]))
         self.assertEqual(self.call("status")["fix_done"], [])
-        def correction(args, prompt, work, *rest):
+        def correction(args, prompt, work, *rest, budget_guard=None):
             path = work / o.PROGRESS
             text = path.read_text(encoding="utf-8")
             self.assertIn("[x] T1.", text)
@@ -348,7 +352,7 @@ class Runtime(unittest.TestCase):
     def test_interim_checkpoint_and_recovery(self):
         self.start()
 
-        def timeout(args, prompt, work, env, timeout, stats=None):
+        def timeout(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.fake(args, prompt, work, env, timeout)
             self.assertIn(o.NOTES, prompt)
             (work / o.NOTES).write_text("Остался pytest", encoding="utf-8")
@@ -368,7 +372,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.call("review")["report"]["status"], "interrupted")
         self.call("fix", dict(feedback="finish"))
 
-        def finish(args, prompt, work, env, timeout, stats=None):
+        def finish(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.assertEqual((work / o.NOTES).read_text(encoding="utf-8"), interim["summary"])
             (work / o.NOTES).write_text(SECRET)
             return self.fake(args, prompt, work, env, timeout)
@@ -390,7 +394,7 @@ class Runtime(unittest.TestCase):
             self.assertEqual(o.report_health(state, {}, 2, old)["summary_age_s"], 540)
             self.assertFalse(o.report_health(state, {}, 2, old)["checkpoint_missing"])
         self.start()
-        def partial(args, prompt, work, env, timeout, stats):
+        def partial(args, prompt, work, env, timeout, stats, budget_guard=None):
             self.assertIn(stats["soft_limit_at"], prompt)
             self.assertIn(stats["deadline_at"], prompt)
             self.assertEqual(stats["reserve_s"], 300)
@@ -437,7 +441,7 @@ class Runtime(unittest.TestCase):
         with self.assertRaisesRegex(p.Failure, "already_planned"):
             self.call("plan-checks", commands)
         folder = self.root / ws.STATE / "runs" / Path(self.name).stem / "1"
-        def worker(*args):
+        def worker(*args, budget_guard=None):
             pre = json.loads((folder / "preflight-1.json").read_bytes())
             self.assertEqual(pre["check_plan"]["G.full"], dict(command="pytest -q", reason="host_only", kind="tests"))
             self.assertEqual(pre["done"], [])
@@ -483,7 +487,7 @@ class Runtime(unittest.TestCase):
     def test_host_history_and_warning_comparison(self):
         self.start(stages=[dict(tasks=["task"], scope=["src/"], required_checks={"G.full": "tests"})] * 2)
         for stage in (1, 2):
-            def worker(*args):
+            def worker(*args, budget_guard=None):
                 args[2].joinpath("src/main.c").write_text(str(stage))
                 return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
             with patch.object(p, "process", side_effect=worker):
@@ -728,7 +732,7 @@ class Runtime(unittest.TestCase):
         self.start(required_checks=checks, environments={"G": "C:/gui/python.exe", "K": "C:/core/python.exe"})
         self.assertEqual(self.call("status")["pending_verify"], checks)
 
-        def finish(*args):
+        def finish(*args, budget_guard=None):
             self.assertIn("host_only", args[1])
             self.fake(*args)
             return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
@@ -968,7 +972,7 @@ class Runtime(unittest.TestCase):
                    stages=[dict(tasks=["part1"], scope=["src/"]), dict(tasks=["part2"], scope=["src/"])])
         self.assertIn("endpoint=" + tag, (self.root / self.name).read_text(encoding="utf-8"))
         p.catalog.return_value = dict(INFO, endpoint=tag, provider_name="Crusoe", quantization="fp4")
-        def local(args, prompt, work, env, timeout, stats=None):
+        def local(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.assertNotEqual(env[p.KEY], SECRET)
             base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
             self.assertTrue(base.startswith("http://127.0.0.1:"))
@@ -999,7 +1003,7 @@ class Runtime(unittest.TestCase):
         tag = "crusoe/fp4"
         self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint={tag} -- work")
         p.catalog.return_value = dict(INFO, endpoint=tag, provider_name="Crusoe", quantization="fp4")
-        def local(args, prompt, work, env, timeout, stats):
+        def local(args, prompt, work, env, timeout, stats, budget_guard=None):
             base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
             req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
                           {"Authorization": "Bearer " + env[p.KEY]})
@@ -1039,7 +1043,7 @@ class Runtime(unittest.TestCase):
         p.catalog.return_value = info
         tracker = p.RelayMetrics(row, "Crusoe")
         with patch.object(p, "RelayMetrics", return_value=tracker):
-            def timeout(*args):
+            def timeout(*args, budget_guard=None):
                 for n in range(2):
                     index = tracker.start()
                     tracker.phase(index, "stream", 200)
@@ -1076,7 +1080,7 @@ class Runtime(unittest.TestCase):
     def test_pinned_route_rejects_mismatched_metadata(self):
         self.start(f"$orchestrator provider=openrouter model={MODEL} endpoint=crusoe/fp4 -- work")
         p.catalog.return_value = dict(INFO, endpoint="crusoe/fp4", provider_name="Crusoe", quantization="fp4")
-        def local(args, prompt, work, env, timeout, stats=None):
+        def local(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             base = json.loads(next(arg.split("=", 1)[1] for arg in args if ".base_url=" in arg))
             req = Request(base + "/responses", json.dumps({"model": MODEL}).encode(),
                           {"Authorization": "Bearer " + env[p.KEY]})
@@ -1096,7 +1100,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.call("status")["status"], "interrupted")
 
     def test_catalog(self):
-        entry = dict(id=MODEL, pricing=dict(prompt="0", completion="0"), supported_parameters=["tools"])
+        entry = dict(id=MODEL + ":free", pricing=dict(prompt="0", completion="0"), supported_parameters=["tools"])
         for meta, accepted in [({}, False), ({"supported_efforts": []}, False),
                                ({"supported_efforts": None}, True), ({"supported_efforts": ["high"]}, True)]:
             entry["reasoning"] = meta
@@ -1256,7 +1260,7 @@ class Runtime(unittest.TestCase):
         full = dict(command="& C:/venv/python.exe -m pytest -q", exit_code=1,
                     aggregated_output=f"bash.exe: *** fatal error - NtCreateDirectoryObject(msys): 0xC0000022\n{SECRET}")
 
-        def finish(*args):
+        def finish(*args, budget_guard=None):
             self.fake(*args)
             return 0, events(report, [focused, full, focused]), b""
 
@@ -1334,7 +1338,7 @@ class Runtime(unittest.TestCase):
         (self.root / "src/untracked.c").write_bytes(b"other")
         self.start()
 
-        def edit(args, prompt, work, env, timeout, stats=None):
+        def edit(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.assertFalse((work / ".git").exists())
             self.assertFalse((work / "hidden.txt").exists())
             self.assertEqual((work / "src/main.c").read_bytes(), self.file.read_bytes())
@@ -1415,7 +1419,7 @@ class Runtime(unittest.TestCase):
         commands = [dict(command=f"& 'C:/{SECRET}/python.exe' -m pytest", exit_code=0,
                          aggregated_output=SECRET)]
         stream = events(REPORT, commands).splitlines()[0] + b'\n{"type":"item.start'
-        def timeout(args, prompt, work, env, remaining, stats=None):
+        def timeout(args, prompt, work, env, remaining, stats=None, budget_guard=None):
             return process([sys.executable, "-c",
                             f"import time; print({stream!r}.decode(), flush=True); time.sleep(20)"],
                            "", work, env, 1)
@@ -1443,7 +1447,7 @@ class Runtime(unittest.TestCase):
                 (unsafe_text, "expected_list", None, None)):
             with self.subTest(done=done):
                 self.start(stages=[dict(tasks=["a", "b", "c"], scope=["src/"])])
-                def worker(args, prompt, work, *rest):
+                def worker(args, prompt, work, *rest, budget_guard=None):
                     self.fake(args, prompt, work, *rest)
                     checks = work / o.PROGRESS
                     checks.write_bytes(checks.read_bytes().replace(b"[ ] T", b"[x] T"))
@@ -1483,7 +1487,7 @@ class Runtime(unittest.TestCase):
 
     def test_recover_timeout_without_executor(self):
         self.start(stages=[dict(tasks=["first"], scope=["src/"])] * 2)
-        def timeout(*args):
+        def timeout(*args, budget_guard=None):
             self.fake(*args)
             raise p.Failure("timeout")
         with patch.object(p, "process", side_effect=timeout) as worker:
@@ -1568,7 +1572,7 @@ class Runtime(unittest.TestCase):
                 raise PermissionError(13, "archive denied")
             return rename(path, target)
 
-        def correction(args, prompt, sandbox, *rest):
+        def correction(args, prompt, sandbox, *rest, budget_guard=None):
             code, events_data, log = self.fake(args, prompt, sandbox, *rest)
             (sandbox / "src/main.c").write_bytes(b"revised\n")
             return code, events_data, log
@@ -1616,7 +1620,7 @@ class Runtime(unittest.TestCase):
 
     def test_outside_scope_recheck_and_direct_feedback(self):
         self.start()
-        def outside(args, prompt, work, *rest):
+        def outside(args, prompt, work, *rest, budget_guard=None):
             (work / "extra").write_bytes(b"unexpected")
             return self.fake(args, prompt, work, *rest)
         with patch.object(p, "process", side_effect=outside), self.assertRaises(p.Failure) as err:
@@ -1627,7 +1631,7 @@ class Runtime(unittest.TestCase):
         folder = self.root / ws.STATE / "runs" / self.name / "1"
         (folder / "work/extra").unlink()
         self.call("fix", {"feedback": "Use TOMLKit"})
-        def correction(args, prompt, work, *rest):
+        def correction(args, prompt, work, *rest, budget_guard=None):
             self.assertIn("Use TOMLKit", prompt)
             self.assertEqual((work / "src/main.c").read_bytes(), b"edited\n")
             (work / ".pytest_cache").mkdir()
@@ -1643,7 +1647,7 @@ class Runtime(unittest.TestCase):
         self.start(read_scope=["rules.txt"])
         (self.root / "private.txt").write_text("local")
         (self.root / "rules.txt").write_text("rules")
-        def limited(args, prompt, work, *rest):
+        def limited(args, prompt, work, *rest, budget_guard=None):
             self.assertFalse((work / "private.txt").exists())
             self.assertTrue((work / "rules.txt").exists())
             return self.fake(args, prompt, work, *rest)
@@ -1659,7 +1663,7 @@ class Runtime(unittest.TestCase):
 
     def test_partial_and_retry(self):
         self.start(stages=[dict(tasks=["first", "second"], scope=["src/"])] * 2)
-        def interrupt(args, prompt, work, *rest):
+        def interrupt(args, prompt, work, *rest, budget_guard=None):
             progress = work / o.PROGRESS
             progress.write_bytes(b"\xef\xbb\xbf" + progress.read_bytes().replace(b"[ ] T1", b"[X] T1") + b"\r\n")
             (work / "src/main.c").write_bytes(b"half")
@@ -1667,7 +1671,7 @@ class Runtime(unittest.TestCase):
         with patch.object(p, "process", side_effect=interrupt), self.assertRaisesRegex(p.Failure, "cancelled"):
             self.call("run")
         self.assertEqual(self.call("status")["done"], [1])
-        def finish(args, prompt, work, *rest):
+        def finish(args, prompt, work, *rest, budget_guard=None):
             self.assertEqual((work / "src/main.c").read_bytes(), b"half")
             self.assertIn("[x] T1", prompt)
             return 0, events(dict(REPORT, done=[1, 2])), b""
@@ -1709,7 +1713,7 @@ class Runtime(unittest.TestCase):
 
     def blocked_stage(self, report):
         self.start(stages=[dict(tasks=["code", "test"], scope=["src/"])] * 2)
-        def finish(args, prompt, work, *rest):
+        def finish(args, prompt, work, *rest, budget_guard=None):
             self.assertIn('"done":[1, 2]', prompt)
             self.fake(args, prompt, work, *rest)
             return 0, events(report), b""
@@ -1794,7 +1798,7 @@ class Runtime(unittest.TestCase):
     def test_verify_enriches_existing_openrouter_review(self):
         self.start()
         original = dict(REPORT, build="skipped", tests="skipped")
-        def finish(*args):
+        def finish(*args, budget_guard=None):
             self.fake(*args)
             return 0, events(original, []), b""
         with patch.object(p, "process", side_effect=finish):
@@ -1810,7 +1814,7 @@ class Runtime(unittest.TestCase):
     def test_partial_report_does_not_overwrite_checklist_or_hide_failed_tests(self):
         self.start(stages=[dict(tasks=["code", "test"], scope=["src/"])])
         report = dict(REPORT, tests="failed", build="skipped")
-        def finish(args, prompt, work, *rest):
+        def finish(args, prompt, work, *rest, budget_guard=None):
             progress = work / o.PROGRESS
             progress.write_bytes(progress.read_bytes().replace(b"[ ]", b"[x]"))
             self.fake(args, prompt, work, *rest)
@@ -1825,7 +1829,7 @@ class Runtime(unittest.TestCase):
 
     def test_unverified_result_requires_proof_and_preserves_claims(self):
         self.start()
-        def edit(*args):
+        def edit(*args, budget_guard=None):
             self.fake(*args)
             return 0, b"\n".join(events(REPORT).splitlines()[2:]), b""
         with patch.object(p, "process", side_effect=edit):
@@ -1894,9 +1898,12 @@ class Stage1Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
-        self.enterContext(patch.object(o, "effective_budget", return_value=None))
-        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
-        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(
+            SimpleNamespace(limit=p.Decimal("10"), limit_remaining=p.Decimal("5"),
+                            effective_budget_remaining=None), None)))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(
+            SimpleNamespace(total_credits=p.Decimal("100"), total_usage=p.Decimal("0"),
+                            balance=p.Decimal("100")), None, True)))
         self.enterContext(_stub_unpinned_route(self))
         self.name = ""
 
@@ -1922,7 +1929,7 @@ class Stage1Defects(unittest.TestCase):
             finally:
                 captured.set()
 
-        def worker(args, prompt, work, env, timeout, stats=None):
+        def worker(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             progress = work / o.PROGRESS
             progress.write_text(progress.read_text(encoding="utf-8").replace("[ ] T1", "[x] T1"), encoding="utf-8")
             written.set()
@@ -1961,7 +1968,7 @@ class Stage1Defects(unittest.TestCase):
 
     def test_defect_a_secret_and_symlink_still_rejected(self):
         self.start()
-        def write_secret(args, prompt, work, *rest):
+        def write_secret(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_text(SECRET, encoding="utf-8")
             (work / o.PROGRESS).unlink()
             return 0, events(REPORT), b""
@@ -1977,7 +1984,7 @@ class Stage1Defects(unittest.TestCase):
             if path.name == o.PROGRESS:
                 return os.stat_result((0o120777, *meta[1:]))
             return meta
-        def noop(args, prompt, work, *rest):
+        def noop(args, prompt, work, *rest, budget_guard=None):
             return 0, events(REPORT), b""
         with patch.object(p, "process", side_effect=noop), patch.object(Path, "lstat", fake_lstat), \
                 self.assertRaisesRegex(p.Failure, "unsafe_link"):
@@ -1987,7 +1994,7 @@ class Stage1Defects(unittest.TestCase):
             target = Path(outside) / "real.md"
             target.write_text("- [x] T1. work\n", encoding="utf-8")
             self.start()
-            def link_checklist(args, prompt, work, *rest):
+            def link_checklist(args, prompt, work, *rest, budget_guard=None):
                 progress = work / o.PROGRESS
                 progress.unlink()
                 try:
@@ -2006,7 +2013,7 @@ class Stage1Defects(unittest.TestCase):
         self.assertFalse(ws.eligible("credentials.json"))
         self.start()
         folder = self.root / ws.STATE / "runs" / self.name / "1"
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / "src/secrets_manager.c").write_text("int init_secrets(void);\n", encoding="utf-8")
             (work / "src/build").mkdir()
@@ -2031,7 +2038,7 @@ class Stage1Defects(unittest.TestCase):
 
     def test_defect_b_secret_in_excluded_in_scope_rejected(self):
         self.start()
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / "src/secrets_manager.c").write_text(SECRET, encoding="utf-8")
             return 0, events(REPORT), b""
@@ -2045,7 +2052,7 @@ class Stage1Defects(unittest.TestCase):
     def test_defect_b_caches_and_tool_dirs_do_not_block(self):
         self.start()
         folder = self.root / ws.STATE / "runs" / self.name / "1"
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             for rel in ("__pycache__/mod.pyc", "src/__pycache__/a.pyc", ".pytest_cache/nodeids",
                         ".git/HEAD", ".agents/extra.md", ".codex/tmp.toml", ".env"):
@@ -2075,7 +2082,7 @@ class Stage1Defects(unittest.TestCase):
         self.start(required_checks={"K": "tests"})
         folder = self.root / ws.STATE / "runs" / self.name / "1"
 
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / "main.o").write_bytes(b"obj")
             (work / "src/helper.o").write_bytes(b"obj2")
@@ -2116,7 +2123,7 @@ class Stage1Defects(unittest.TestCase):
     def test_defect_c_worker_gitignore_edits_have_no_effect(self):
         self._init_git()
         self.start()
-        def try_hide(args, prompt, work, *rest):
+        def try_hide(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / ".gitignore").write_bytes(b"escape.c\n")
             (work / "escape.c").write_bytes(b"bad\n")
@@ -2132,7 +2139,7 @@ class Stage1Defects(unittest.TestCase):
     def test_defect_c_non_git_project_unchanged(self):
         (self.root / ".gitignore").write_bytes(b"*.o\n")
         self.start()
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "main.o").write_bytes(b"obj")
             return 0, events(REPORT), b""
         with patch.object(p, "process", side_effect=worker), \
@@ -2145,7 +2152,7 @@ class Stage1Defects(unittest.TestCase):
         tracked.write_bytes(b"old\n")
         subprocess.run(["git", "add", "-f", "src/kept.o"], cwd=self.root, env=ws.git_env(), check=True)
         self.start()
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/kept.o").write_bytes(b"new\n")
             return 0, events(REPORT), b""
         with patch.object(p, "process", side_effect=worker):
@@ -2159,7 +2166,7 @@ class Stage1Defects(unittest.TestCase):
         self.start(scope=["fw/"])
         folder = self.root / ws.STATE / "runs" / self.name / "1"
 
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "fw/src/main.c").write_bytes(b"edited\n")
             for rel in ("fw/.pio/build/env/firmware.bin", "fw/.pio/core/app.json", "fw/target/debug/app"):
                 target = work / rel
@@ -2180,7 +2187,7 @@ class Stage1Defects(unittest.TestCase):
         self.start()
         folder = self.root / ws.STATE / "runs" / self.name / "1"
 
-        def worker_ignored(args, prompt, work, *rest):
+        def worker_ignored(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / "src/build").mkdir()
             (work / "src/build/gen.h").write_text("#define GEN 1\n", encoding="utf-8")
@@ -2195,7 +2202,7 @@ class Stage1Defects(unittest.TestCase):
         self.start()
         folder2 = self.root / ws.STATE / "runs" / self.name / "1"
 
-        def worker_private(args, prompt, work, *rest):
+        def worker_private(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             (work / "src/secrets_manager.c").write_text("int init(void);\n", encoding="utf-8")
             return 0, events(REPORT), b""
@@ -2230,7 +2237,7 @@ class Stage1Defects(unittest.TestCase):
                 return os.stat_result((0o120777, *meta[1:]))
             return meta
 
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "fw/src/main.c").write_bytes(b"edited\n")
             for rel in ("fw/node_modules/.bin/cli", "fw/build/sym"):
                 target = work / rel
@@ -2253,7 +2260,7 @@ class Stage1Defects(unittest.TestCase):
             self._init_git()
             self.start(scope=["fw/"])
 
-            def worker_real_link(args, prompt, work, *rest):
+            def worker_real_link(args, prompt, work, *rest, budget_guard=None):
                 (work / "fw/src/main.c").write_bytes(b"edited\n")
                 bin_dir = work / "fw/node_modules/.bin"
                 bin_dir.mkdir(parents=True, exist_ok=True)
@@ -2273,7 +2280,7 @@ class Stage1Defects(unittest.TestCase):
         self.start(scope=["fw/", "src/"])
         (self.root / "fw").mkdir()
 
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "src/main.c").write_bytes(b"edited\n")
             for i in range(120):
                 p_nm = work / f"fw/node_modules/pkg/file_{i}.js"
@@ -2329,7 +2336,7 @@ class Stage1Defects(unittest.TestCase):
         self.start(scope=["fw/"], required_checks={"K": "tests"})
         folder = self.root / ws.STATE / "runs" / self.name / "1"
 
-        def worker(args, prompt, work, *rest):
+        def worker(args, prompt, work, *rest, budget_guard=None):
             (work / "fw/src/main.c").write_bytes(b"edited\n")
             return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
 
@@ -2366,7 +2373,7 @@ class Stage1Defects(unittest.TestCase):
         # refresh-base also ignores newly created ignored artifacts without failing with review_changed
         self.start(scope=["fw/"], required_checks={"K": "tests"})
         folder2 = self.root / ws.STATE / "runs" / self.name / "1"
-        def worker2(args, prompt, work, *rest):
+        def worker2(args, prompt, work, *rest, budget_guard=None):
             (work / "fw/src/main.c").write_bytes(b"edited2\n")
             return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
         with patch.object(p, "process", side_effect=worker2):
@@ -2406,15 +2413,18 @@ class Stage2Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
-        self.enterContext(patch.object(o, "effective_budget", return_value=None))
-        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
-        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(
+            SimpleNamespace(limit=p.Decimal("10"), limit_remaining=p.Decimal("5"),
+                            effective_budget_remaining=None), None)))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(
+            SimpleNamespace(total_credits=p.Decimal("100"), total_usage=p.Decimal("0"),
+                            balance=p.Decimal("100")), None, True)))
         self.enterContext(patch.object(p.time, "sleep"))
 
     def test_defect_e_unpinned_unguarded_run_uses_relay_and_ephemeral_token(self):
         seen = []
 
-        def local(args, prompt, work, env, timeout, stats=None):
+        def local(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             seen.append((env.get(p.KEY), [a for a in args if ".base_url=" in a]))
             self.assertNotEqual(env.get(p.KEY), SECRET)
             base_arg = next(a.split("=", 1)[1] for a in args if ".base_url=" in a)
@@ -2452,7 +2462,7 @@ class Stage2Defects(unittest.TestCase):
     def test_defect_e_retries_use_fresh_ephemeral_tokens_without_leaking_key(self):
         tokens = []
 
-        def local(args, prompt, work, env, timeout, stats=None):
+        def local(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.assertNotEqual(env.get(p.KEY), SECRET)
             tokens.append(env[p.KEY])
             if len(tokens) == 1:
@@ -2483,7 +2493,7 @@ class Stage2Defects(unittest.TestCase):
         self.assertEqual(result["metrics"]["launches"], 2)
 
     def test_defect_e_unpinned_run_requires_routed_response(self):
-        def silent(args, prompt, work, env, timeout, stats=None):
+        def silent(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             self.assertNotEqual(env.get(p.KEY), SECRET)
             (work / "src/main.c").write_bytes(b"edited\n")
             return 0, events(REPORT), b""
@@ -2508,7 +2518,7 @@ class Stage2Defects(unittest.TestCase):
         self.assertEqual(result["status"], "awaiting_verify")
         return ident, result["changes"]
 
-    def _edit_worker(self, args, prompt, work, env, timeout, stats=None):
+    def _edit_worker(self, args, prompt, work, env, timeout, stats=None, budget_guard=None):
         (work / "src/main.c").write_bytes(b"edited\n")
         return 0, events(dict(REPORT, build="skipped", tests="skipped"), []), b""
 
@@ -2994,9 +3004,12 @@ class Stage3Defects(unittest.TestCase):
         self.enterContext(patch.object(p.shutil, "which", return_value=str(Path.cwd().parent / "codex.exe")))
         self.enterContext(patch.object(p, "key_usage", return_value=None))
         self.enterContext(patch.object(p, "probe_mxc", return_value={"status": "passed"}))
-        self.enterContext(patch.object(o, "effective_budget", return_value=None))
-        self.enterContext(patch.object(p, "_key_observation", return_value=(None, "balance_unavailable")))
-        self.enterContext(patch.object(p, "_credits_observation", return_value=(None, "balance_unavailable", False)))
+        self.enterContext(patch.object(p, "_key_observation", return_value=(
+            SimpleNamespace(limit=p.Decimal("10"), limit_remaining=p.Decimal("5"),
+                            effective_budget_remaining=None), None)))
+        self.enterContext(patch.object(p, "_credits_observation", return_value=(
+            SimpleNamespace(total_credits=p.Decimal("100"), total_usage=p.Decimal("0"),
+                            balance=p.Decimal("100")), None, True)))
         self.enterContext(_stub_unpinned_route(self))
 
     def _init_git(self, ignore=b"*.o\n"):
@@ -3024,7 +3037,7 @@ class Stage3Defects(unittest.TestCase):
         return out
 
     def _edit_worker(self, content=b"edited\n", report=None):
-        def worker(args, prompt, work, env, timeout, stats=None):
+        def worker(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             (work / "src/main.c").write_bytes(content)
             return 0, events(report or REPORT), b""
         return worker
@@ -3240,7 +3253,7 @@ class Stage3Defects(unittest.TestCase):
             stages=stages))
         ident = setup["id"]
 
-        def worker(args, prompt, work, env, timeout, stats=None):
+        def worker(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             (work / "src/a.c").write_bytes(b"a-work\n")
             (work / "src/b.c").write_bytes(b"b-work\n")
             (work / "src/new.c").write_bytes(b"new-work\n")
@@ -3477,7 +3490,7 @@ class Stage3Defects(unittest.TestCase):
             stages=stages))
         ident = setup["id"]
 
-        def worker(args, prompt, work, env, timeout, stats=None):
+        def worker(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             (work / "src/a.c").write_bytes(b"a-work\n")
             (work / "src/b.c").write_bytes(b"b-work\n")
             (work / "src/new.c").write_bytes(b"new-work\n")
@@ -3581,7 +3594,7 @@ class Stage3Defects(unittest.TestCase):
             command=f"$orchestrator provider=openrouter model={MODEL} -- work", scope=["src/"]))
         ident = setup["id"]
 
-        def worker(args, prompt, work, env, timeout, stats=None):
+        def worker(args, prompt, work, env, timeout, stats=None, budget_guard=None):
             (work / "src/a.c").write_bytes(b"a-work\n")
             (work / "src/b.c").write_bytes(b"b-work\n")
             return 0, events(REPORT), b""
@@ -4108,8 +4121,8 @@ class CatalogNetwork(unittest.TestCase):
             check(tag, supported_parameters=[])
         with self.assertRaisesRegex(p.Failure, "unsupported_effort"):
             check(tag, supported_parameters=["tools"])
-        model = MODEL
-        entry.update(id=MODEL, pricing=dict(prompt="0", completion="0"))
+        model = MODEL + ":free"
+        entry.update(id=model, pricing=dict(prompt="0", completion="0"))
         with self.assertRaisesRegex(p.Failure, "free_unconfirmed"):
             check(tag, pricing=dict(prompt="0.1", completion="0"))
 

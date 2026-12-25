@@ -15,7 +15,7 @@ Read this guide only when the user explicitly requests importing or previewing a
 2. Present to the user:
    - The exact `sha256` digest and `revision`
    - Proposed stages, `required_checks`, `scope`, and `out_of_scope`
-   - Effective `execution` values returned by preview (including defaults and whether `reserve_usd` / `budget_interval` is active) and `limitations`
+   - Effective `execution` values returned by preview (including defaults and the active `budget` — `0.50` USD reserve by default for paid OpenRouter models, absent for `:free` without explicit `reserve_usd` and for `openai`) and `limitations`. Because `budget` is part of `execution_sha256`, any previously generated approval without `budget` is rejected (`bundle_approval_mismatch`) and requires a fresh `bundle-preview` and user approval; re-importing a pre-change paid OpenRouter bundle with the fresh approval and default reserve succeeds idempotently without creating a second run.
    - Note unsupported mandatory criteria explicitly rather than dropping them.
 3. Only after the user explicitly confirms that exact `revision` and `execution` configuration, add the complete, unchanged `approval` object from preview (`plan_id`, `revision`, `sha256`, `execution_sha256`) to the request and call `bundle-import`.
 4. Preserve legacy `plan=.codex-orchestrator/plans/<id>.md` exclusively for resuming an already saved runtime run, not for importing new specifications.

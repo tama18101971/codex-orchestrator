@@ -8,7 +8,7 @@ When you invoke `$orchestrator`, the primary model plans the stages, assigns one
 
 For multi-stage tasks, you can [resume a saved plan](docs/usage.md#from-task-to-acceptance). If you need to change the host project before accepting an OpenRouter result, see [Refreshing the base before verification](docs/usage.md#refreshing-the-base-before-verification).
 
-To check the remaining USD allowance on your OpenRouter key, invoke the separate [`$openrouter-key-balance` skill](docs/openrouter.md#check-a-keys-remaining-limit). Checking the key does not start an executor. To pause a run automatically near the key limit, [set a reserve](docs/openrouter.md#automatic-budget-pause) when starting the task. Use `$orchestrator status` or `$orchestrator resume` in the same repository, even in a new chat.
+To check the remaining USD allowance on your OpenRouter key, invoke the separate [`$openrouter-key-balance` skill](docs/openrouter.md#check-a-keys-remaining-limit) (checks only the key's own cap, not the account balance). Checking the key does not start an executor. For paid OpenRouter tasks, automatic balance and limit protection is enabled by default with a `0.50` USD reserve (except `:free` models unless you set `reserve_usd`); see [automatic budget pause](docs/openrouter.md#automatic-budget-pause) and session-only `OPENROUTER_MANAGEMENT_KEY` setup. Use `$orchestrator status` or `$orchestrator resume` in the same repository, even in a new chat.
 
 For an idea that needs design decisions, start with [`$project-planner`](docs/project-planner.md). It interviews you in your language and saves a repo-local specification. Approving a plan does not import it, start a worker, or authorize spending.
 
@@ -35,7 +35,7 @@ For a multi-stage task, the orchestrator creates a Markdown plan. The executor w
 
 ## Requirements
 
-The built-in executor requires Codex with support for skills and subagents, and access to the selected model. Python 3.11+ tracks state and statistics for both providers. Without Python, only the built-in executor is supported: manage stages manually, without automatic statistics. OpenRouter also requires Git, a compatible Codex CLI executable, sandbox support, and the `OPENROUTER_API_KEY` environment variable. The control script uses the Python standard library. The PowerShell 5.1/7 and Bash installers work offline without Python. On Unix they require standard utilities, including `sha256sum` or `shasum`.
+The built-in executor requires Codex with support for skills and subagents, and access to the selected model. Python 3.11+ tracks state and statistics for both providers. Without Python, only the built-in executor is supported: manage stages manually, without automatic statistics. OpenRouter also requires Git, a compatible Codex CLI executable, sandbox support, and the `OPENROUTER_API_KEY` environment variable (plus optional session-only `OPENROUTER_MANAGEMENT_KEY` to monitor account credits via `GET /api/v1/credits`; without it, keys with no spend limit pause with `no_key_limit`). The control script uses the Python standard library. The PowerShell 5.1/7 and Bash installers work offline without Python. On Unix they require standard utilities, including `sha256sum` or `shasum`.
 
 ## Quick installation
 

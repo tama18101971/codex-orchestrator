@@ -12,15 +12,15 @@ Start a new Codex session in the root of the project where the skill is installe
 | `effort` | For `openai`, defaults to `high` if supported. For `openrouter`, omit it to let the model service choose. Explicit levels are validated. |
 | `iterations` | Number of additional correction attempts allowed after review **per stage**. Defaults to 3; 0 permits only the initial assignment. |
 | `plan` | Defaults to `auto`. When resuming with `plan=<path>`, you may also supply `iterations` and, for OpenRouter, `endpoint`. |
-| `reserve_usd` | Positive per-key reserve in USD. Opt-in for new OpenRouter tasks only. |
-| `budget_interval` | Active budget-check interval, 1–3600 whole seconds (default 60); requires `reserve_usd`. |
+| `reserve_usd` | Positive budget reserve in USD for OpenRouter. Defaults to `0.50` USD on paid models (including older saved runs without `budget`). `:free` models have no guard unless `reserve_usd` is set explicitly. |
+| `budget_interval` | Active budget-check interval, 1–3600 whole seconds (default 60). Does not require `reserve_usd` on paid OpenRouter models; returns `reserve_required` on `:free` without `reserve_usd` and `budget_requires_openrouter` on `openai`. |
 | `--` | Separates parameters from task text, especially when the first word contains `=`. |
 
 ## Status and resume without an ID
 
 From a chat opened in the installed project's root, enter `$orchestrator status` to see task names, progress and the next action without contacting a provider. A bare `$orchestrator` never starts a task. Enter `$orchestrator resume` to continue a saved task in that same repository; no remembered ID or original chat is needed.
 
-- One eligible run: continue that run after checking its state and saved work. A [budget pause](openrouter.md#automatic-budget-pause) also requires a fresh key check. Accepted stages are not rerun.
+- One eligible run: continue that run after checking its state and saved work. A [budget pause](openrouter.md#automatic-budget-pause) also requires a fresh key limit and account balance check. Accepted stages are not rerun.
 - Multiple candidates: choose by task name and progress. The most recent one is not selected automatically.
 - Already running: show progress rather than starting a duplicate. No eligible run: report that fact without creating a task or searching neighboring repositories.
 
